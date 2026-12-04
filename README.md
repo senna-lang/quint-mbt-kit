@@ -69,12 +69,17 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
    | `QUINT_MBT_KIT_FAILED` | a file the test appends failed trace file names to, one per line |
    | `QUINT_MBT_KIT_SEED` | the seed |
 
-4. If the command succeeds, deletes the directory. If it fails:
+5. If the command succeeds, deletes the directory. If it fails:
    - reports the regression traces that still fail;
-   - unless one of them failed (the bug is already captured), takes the first fresh trace listed in `QUINT_MBT_KIT_FAILED` (one bug usually fails many), cuts it to its first failing step and saves it to `regressions/<seed>_trace_<n>.itf.json`;
+   - unless one of them failed (the bug is already captured), takes the first fresh trace listed in `QUINT_MBT_KIT_FAILED` (one bug usually fails many), shrinks it (below) and saves it to `regressions/<seed>_trace_<n>.itf.json`;
    - keeps the directory and prints the seed to rerun with.
 
-   Cutting relies on two facts: every prefix of a trace is a behaviour of the model, and a replay that fails at step k fails for every prefix that reaches k. quint-mbt-kit binary-searches the prefix length, replaying the one trace alone about log2(steps) times. A trace that passes alone (the failure depended on other traces, or is flaky) is saved whole. `--no-shrink` skips this.
+   Shrinking replays the one trace alone, and keeps a change only if the test still fails:
+
+   1. **Cut after the first failure.** Every prefix of a trace is a behaviour of the model, and a replay that fails at step k fails for every prefix that reaches k, so a binary search over the prefix length finds k in about log2(steps) replays.
+   2. **Remove steps it did not need.** Windows of the middle steps are removed, half of them first, then smaller (as in delta debugging). Removing a step changes every later state, so Quint first takes each candidate's remaining steps (the same mechanism as [rechecking](#rechecking-regression-traces)); only candidates that are still behaviours of the model, with the states Quint reached, go to the test. At most 30 replays are spent here. Then step 1 runs again.
+
+   The recorded `nondet` picks are kept as they are, so a smaller value is never tried. A trace that passes alone (the failure depended on other traces, or is flaky) is saved whole. `--no-shrink` skips shrinking.
 
 The command's exit code is returned. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed, original file).
 

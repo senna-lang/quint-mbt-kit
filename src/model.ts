@@ -191,50 +191,52 @@ function canonical(value: unknown): string {
   return JSON.stringify(sort(value));
 }
 
-export type Verdict =
-  | { kind: "valid" }
-  /** Quint takes every step, but the model now reaches different states from `step` on. */
-  | { kind: "changed"; step: number }
-  /** The step at index `step` is no longer enabled in the model. */
+/** What Quint did with one sequence of steps. */
+export type Replayed =
+  /** Every step was enabled; `states` are Quint's, with each step's MBT fields from the input. */
+  | { kind: "ran"; states: State[] }
+  /** The step at index `step` is not enabled. */
   | { kind: "impossible"; step: number }
-  /** The trace could not be rebuilt as Quint; nothing is known. */
+  /** The steps could not be written as Quint; nothing is known. */
   | { kind: "unchecked"; reason: string };
 
 /**
- * Replays the action sequence of each trace in Quint and compares the states
- * Quint reaches with the recorded ones.
+ * Has Quint take the recorded steps (action and picks) of each sequence from the
+ * model's initial state, and returns the states it reaches. The states a sequence
+ * recorded are ignored, so a sequence may be an edited trace, such as one with
+ * steps removed.
  */
-export async function revalidate(
+export async function replaySteps(
   config: Config,
   corpus: Corpus,
-  traces: readonly { readonly name: string; readonly states: readonly State[] }[],
-): Promise<Map<string, Verdict>> {
-  const verdicts = new Map<string, Verdict>();
-  if (traces.length === 0) return verdicts;
+  sequences: readonly { readonly name: string; readonly states: readonly State[] }[],
+): Promise<Map<string, Replayed>> {
+  const results = new Map<string, Replayed>();
+  if (sequences.length === 0) return results;
   let model: Model;
   try {
     model = await loadModel(config, corpus);
   } catch (e) {
-    for (const t of traces) verdicts.set(t.name, { kind: "unchecked", reason: (e as Error).message });
-    return verdicts;
+    for (const t of sequences) results.set(t.name, { kind: "unchecked", reason: (e as Error).message });
+    return results;
   }
-  const runs: { name: string; test: string; calls: string[]; states: readonly State[]; firstLine: number }[] = [];
-  for (const [i, t] of traces.entries()) {
+  const runs: { name: string; test: string; calls: string[]; steps: readonly State[]; firstLine: number }[] = [];
+  for (const [i, t] of sequences.entries()) {
     try {
       const calls = t.states.map((s, k) => stepCall(model, s, k === 0));
-      runs.push({ name: t.name, test: `quintMbtKitReplay${i}`, calls, states: t.states, firstLine: 0 });
+      runs.push({ name: t.name, test: `quintMbtKitReplay${i}`, calls, steps: t.states, firstLine: 0 });
     } catch (e) {
-      verdicts.set(t.name, { kind: "unchecked", reason: (e as Error).message });
+      results.set(t.name, { kind: "unchecked", reason: (e as Error).message });
     }
   }
-  if (runs.length === 0) return verdicts;
+  if (runs.length === 0) return results;
 
-  const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-revalidate-"));
+  const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-replay-"));
   try {
     const from = relative(dir, corpus.spec).replace(/\.qnt$/, "");
     // One step per line, so the line of an error tells which step Quint stopped at.
     const lines = [
-      "module quintMbtKitRevalidate {",
+      "module quintMbtKitReplay {",
       `  import ${model.main}.* from "${from.startsWith(".") ? from : `./${from}`}"`,
     ];
     for (const r of runs) {
@@ -243,15 +245,14 @@ export async function revalidate(
       r.calls.forEach((c, k) => lines.push(k === 0 ? `    ${c}` : `    .then(${c})`));
     }
     lines.push("}", "");
-    const source = lines.join("\n");
-    const file = join(dir, "revalidate.qnt");
-    await writeFile(file, source);
+    const file = join(dir, "replay.qnt");
+    await writeFile(file, lines.join("\n"));
     const { output } = await capture(
       ...quintCommand(config.quint, [
         "test",
         file,
         "--main",
-        "quintMbtKitRevalidate",
+        "quintMbtKitReplay",
         "--match",
         "^quintMbtKitReplay\\d+$",
         "--out-itf",
@@ -263,23 +264,55 @@ export async function revalidate(
       const failure = new RegExp(`\\d+\\) ${r.test}:\\n([\\s\\S]*?)\\n\\s*\\n`).exec(output)?.[1];
       if (new RegExp(`ok ${r.test} passed`).test(output)) {
         const doc = JSON.parse(await readFile(join(dir, `${r.test}.itf.json`), "utf8")) as { states: State[] };
-        const differs = r.states.findIndex(
-          (s, k) => doc.states[k] === undefined || canonical(varsOf(s)) !== canonical(varsOf(doc.states[k]!)),
-        );
-        verdicts.set(r.name, differs === -1 ? { kind: "valid" } : { kind: "changed", step: differs });
+        const states = doc.states.map((s, k) => ({
+          ...s,
+          "mbt::actionTaken": r.steps[k]!["mbt::actionTaken"],
+          "mbt::nondetPicks": r.steps[k]!["mbt::nondetPicks"],
+        }));
+        results.set(r.name, { kind: "ran", states });
       } else if (failure?.includes("Error [QNT511]")) {
         // The run as a whole evaluated to false: its last step is not enabled.
-        verdicts.set(r.name, { kind: "impossible", step: r.calls.length - 1 });
+        results.set(r.name, { kind: "impossible", step: r.calls.length - 1 });
       } else if (failure?.includes("Error [QNT513]")) {
         // `then` could not continue: the error points at the line of the step that is not enabled.
-        const line = Number(/revalidate\.qnt:(\d+):/.exec(failure)?.[1]);
-        verdicts.set(r.name, { kind: "impossible", step: line - r.firstLine });
+        const line = Number(/replay\.qnt:(\d+):/.exec(failure)?.[1]);
+        results.set(r.name, { kind: "impossible", step: line - r.firstLine });
       } else {
-        verdicts.set(r.name, { kind: "unchecked", reason: failure ?? output.trim().split("\n").slice(-5).join("\n") });
+        results.set(r.name, { kind: "unchecked", reason: failure ?? output.trim().split("\n").slice(-5).join("\n") });
       }
     }
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+  return results;
+}
+
+export type Verdict =
+  | { kind: "valid" }
+  /** Quint takes every step, but the model now reaches different states from `step` on. */
+  | { kind: "changed"; step: number }
+  /** The step at index `step` is no longer enabled in the model. */
+  | { kind: "impossible"; step: number }
+  /** The trace could not be rebuilt as Quint; nothing is known. */
+  | { kind: "unchecked"; reason: string };
+
+/** Replays each trace's steps in Quint and compares the states Quint reaches with the recorded ones. */
+export async function revalidate(
+  config: Config,
+  corpus: Corpus,
+  traces: readonly { readonly name: string; readonly states: readonly State[] }[],
+): Promise<Map<string, Verdict>> {
+  const verdicts = new Map<string, Verdict>();
+  for (const [name, r] of await replaySteps(config, corpus, traces)) {
+    if (r.kind !== "ran") {
+      verdicts.set(name, r);
+      continue;
+    }
+    const recorded = traces.find((t) => t.name === name)!.states;
+    const differs = recorded.findIndex(
+      (s, k) => r.states[k] === undefined || canonical(varsOf(s)) !== canonical(varsOf(r.states[k]!)),
+    );
+    verdicts.set(name, differs === -1 ? { kind: "valid" } : { kind: "changed", step: differs });
   }
   return verdicts;
 }

@@ -12,11 +12,14 @@ import { fileURLToPath } from "node:url";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
-const SPEC = (observation: string, add = "all { n < 6, n' = n + k }") => `module counter {
+// `toggle` only flips a flag that no verdict looks at, so shrinking should drop it.
+const SPEC = (observation: string, add = "all { n < 6, n' = n + k, flag' = flag }") => `module counter {
   var n: int
-  action init = n' = 0
+  var flag: bool
+  action init = all { n' = 0, flag' = false }
   action add(k: int): bool = ${add}
-  action step = { nondet k = Set(1, 2).oneOf() add(k) }
+  action toggle = all { n' = n, flag' = not(flag) }
+  action step = { nondet k = Set(1, 2).oneOf() any { add(k), toggle } }
   val small = n <= 7
   observation reached = ${observation}
 }
@@ -96,7 +99,9 @@ test("a fresh trace the test reports as failed is saved and replayed by later ru
   const counts = doc.states.map((s: { n: { "#bigint": string } }) => s.n["#bigint"]);
   assert.equal(counts.at(-1), "6", "the saved trace ends where the test first fails");
   assert.equal(counts.indexOf("6"), counts.length - 1, "and keeps nothing after it");
-  assert.match(first.stderr, new RegExp(`first fails at step ${counts.length - 1} of \\d+`));
+  assert.match(first.stderr, new RegExp(`→ ${counts.length - 1} without the steps it did not need`));
+  const actions = doc.states.map((s: Record<string, string>) => s["mbt::actionTaken"]);
+  assert.deepEqual(new Set(actions.slice(1)), new Set(["add"]), "the toggles in between are removed");
   assert.match(first.stderr, /rerun with --seed 0x7/);
 
   const second = replay(dir, "pass", "--new-seed");
@@ -126,7 +131,7 @@ test("with --no-shrink the failed trace is saved whole", () => {
   const doc = JSON.parse(readFileSync(join(dir, "regressions", saved!), "utf8"));
   const original = JSON.parse(readFileSync(join(r.seen!.dir, saved!.slice("0x7_".length)), "utf8"));
   assert.equal(doc.states.length, original.states.length);
-  assert.doesNotMatch(r.stderr, /first fails at step/);
+  assert.doesNotMatch(r.stderr, /after the first failure/);
 });
 
 test("a failing test that lists nothing saves nothing and keeps the traces for inspection", () => {
@@ -165,13 +170,13 @@ test("committed regression traces are rechecked against the model before the tes
   assert.equal(unchanged.code, 0, unchanged.stderr);
   assert.match(unchanged.stderr, /1 of 1 regression traces still fit the model/);
 
-  writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 100, n' = n + k + 1 }"));
+  writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 100, n' = n + k + 1, flag' = flag }"));
   const changed = replay(dir, "pass");
   assert.equal(changed.code, 1);
   assert.match(changed.stderr, /0x7_trace_\d+\.itf\.json: the model now reaches other states from step 1/);
   assert.equal(changed.seen, undefined, "the replay test did not start");
 
-  writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 1, n' = n + k }"));
+  writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 1, n' = n + k, flag' = flag }"));
   const impossible = replay(dir, "pass");
   assert.equal(impossible.code, 1);
   assert.match(impossible.stderr, /0x7_trace_\d+\.itf\.json: step 2 is no longer possible in the model/);

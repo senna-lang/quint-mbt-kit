@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { type Config, type Corpus, UsageError } from "./config.ts";
 import { count, type ItfTrace, report, select, unitsOf } from "./coverage.ts";
-import { revalidate } from "./model.ts";
+import { replaySteps, revalidate } from "./model.ts";
 import { capture, inherit, quintCommand } from "./toolchain.ts";
 
 export class CheckFailure extends Error {
@@ -144,38 +144,100 @@ function replayEnv(replay: Replay, dir: string): NodeJS.ProcessEnv {
 
 const argsFor = (replay: Replay, dir: string) => replay.args.map((a) => a.replaceAll("{dir}", dir));
 
+/** How many extra replays removing steps may spend, on top of the prefix searches. */
+const REMOVAL_REPLAYS = 30;
+
+type TraceState = Record<string, unknown>;
+
 /**
- * Cuts a failed trace to its shortest failing prefix. Every prefix of a trace is
- * itself a behaviour of the model, and a replay that fails at step k fails for
- * every prefix that reaches k, so a binary search over the prefix length finds
- * the first failing step with about log2(steps) replays of that one trace.
+ * Shrinks a failed trace in two ways, keeping only what still fails:
+ * - cut it after its first failing step. Every prefix of a trace is a behaviour of
+ *   the model, and a replay that fails at step k fails for every prefix reaching k,
+ *   so a binary search over the prefix length finds k in about log2(steps) replays.
+ * - remove steps in between, ddmin style: windows of half the middle steps, then
+ *   smaller. Removing a step changes every later state, so Quint replays each
+ *   candidate's remaining steps first (model.ts); only candidates that are still
+ *   behaviours of the model, now with the states Quint reached, go to the test.
+ * A trace that passes when replayed alone is saved whole.
  */
-async function shrink(replay: Replay, file: string, doc: Record<string, unknown>, log: Log): Promise<Record<string, unknown>> {
-  const states = doc.states as unknown[];
+async function shrink(
+  config: Config,
+  corpus: Corpus,
+  replay: Replay,
+  file: string,
+  doc: Record<string, unknown>,
+  log: Log,
+): Promise<Record<string, unknown>> {
   let replays = 0;
-  const fails = async (length: number): Promise<boolean> => {
+  const fails = async (states: readonly TraceState[]): Promise<boolean> => {
     replays++;
     const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-shrink-"));
     try {
-      await writeFile(join(dir, file), JSON.stringify({ ...doc, states: states.slice(0, length) }));
+      await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
       return (await capture(replay.program, argsFor(replay, dir), replayEnv(replay, dir))).code !== 0;
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   };
-  if (!(await fails(states.length))) {
+  const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<TraceState[]> => {
+    let lo = 1;
+    let hi = states.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (await fails(states.slice(0, mid))) hi = mid;
+      else lo = mid + 1;
+    }
+    return states.slice(0, hi);
+  };
+  const removeSteps = async (start: TraceState[]): Promise<TraceState[]> => {
+    let states = start;
+    let budget = REMOVAL_REPLAYS;
+    let size = Math.max(1, Math.floor((states.length - 2) / 2));
+    while (size >= 1 && states.length > 2 && budget > 0) {
+      // Windows over the middle steps: the initial state and the failing last step stay.
+      const candidates: TraceState[][] = [];
+      for (let i = 1; i < states.length - 1; i += size) {
+        candidates.push([...states.slice(0, i), ...states.slice(Math.min(i + size, states.length - 1))]);
+      }
+      const ran = await replaySteps(config, corpus, candidates.map((s, j) => ({ name: String(j), states: s })));
+      const unchecked = [...ran.values()].find((r) => r.kind === "unchecked");
+      if (unchecked?.kind === "unchecked") {
+        log(`${file}: steps are not removed, since Quint cannot replay them: ${unchecked.reason}`);
+        return states;
+      }
+      let accepted: TraceState[] | undefined;
+      for (const j of candidates.keys()) {
+        const r = ran.get(String(j));
+        if (r?.kind !== "ran") continue;
+        if (budget-- <= 0) break;
+        if (await fails(r.states)) {
+          accepted = r.states;
+          break;
+        }
+      }
+      if (accepted) {
+        states = accepted;
+        size = Math.min(size, Math.max(1, Math.floor((states.length - 2) / 2)));
+      } else {
+        size = Math.floor(size / 2);
+      }
+    }
+    return states;
+  };
+
+  const original = doc.states as TraceState[];
+  if (!(await fails(original))) {
     log(`${file} passes when replayed alone, so it is saved whole`);
     return doc;
   }
-  let lo = 1;
-  let hi = states.length;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (await fails(mid)) hi = mid;
-    else lo = mid + 1;
-  }
-  log(`${file} first fails at step ${hi - 1} of ${states.length - 1} (${replays} replays to find it)`);
-  return { ...doc, states: states.slice(0, hi) };
+  const cut = await cutAfterFirstFailure(original);
+  const removed = await removeSteps(cut);
+  const states = removed.length < cut.length ? await cutAfterFirstFailure(removed) : removed;
+  log(
+    `${file}: ${original.length - 1} steps → ${cut.length - 1} after the first failure` +
+      ` → ${states.length - 1} without the steps it did not need (${replays} replays)`,
+  );
+  return { ...doc, states };
 }
 
 /**
@@ -260,7 +322,7 @@ export async function run(
     } else if (first) {
       log(`${fresh.length} fresh traces failed`);
       const doc = JSON.parse(await readFile(join(dir, first), "utf8")) as Record<string, unknown>;
-      const kept = options.shrink ? await shrink(replay, first, doc, log) : doc;
+      const kept = options.shrink ? await shrink(config, corpus, replay, first, doc, log) : doc;
       log(`saved ${await saveRegression(config, corpus, seed, first, kept)}`);
     }
   }
