@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "description": "Make passing Quint model-based tests mean more: property-based testing practices (seed rotation, shrunk regression traces, flaky detection, coverage) for replay tests in any language",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/senna-lang/quint-mbt-kit.git"
+  },
   "type": "module",
   "bin": {
     "quint-mbt-kit": "dist/cli.js"

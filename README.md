@@ -26,13 +26,10 @@ In Quint's MBT, the model generates traces, and a test in your language replays 
 Use Node 22 or later and npm on macOS or Linux. Native Windows is not supported. quint-mbt-kit runs Quint with `npx --yes @informalsystems/quint@<version>`, so npm pins the version from the config and caches it. Run Quint's own commands (`typecheck`, `test`, `verify`) the same way.
 
 ```sh
-git clone https://github.com/senna-lang/quint-mbt-kit.git
-cd quint-mbt-kit
-npm ci
-npm pack
+npm install --save-dev quint-mbt-kit
 ```
 
-Install the resulting `quint-mbt-kit-0.1.0.tgz` from your project directory with `npm install --save-dev /path/to/quint-mbt-kit-0.1.0.tgz`. Then run `npx quint-mbt-kit`. The package is not published on npm.
+Then run `npx quint-mbt-kit`.
 
 ## Configure
 
