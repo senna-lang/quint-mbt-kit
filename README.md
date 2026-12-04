@@ -1,16 +1,29 @@
 # quint-mbt-kit
 
-Three things Quint's model-based testing (MBT) tooling leaves to each project, for replay tests in any language:
+Make passing model-based tests (MBT) with [Quint](https://github.com/informalsystems/quint) mean more.
 
-- **Seed rotation.** Generating traces with one fixed seed replays the same scenarios forever. `run --new-seed` generates with a fresh seed and prints it, so a scheduled job explores new scenarios and any failure can be rerun exactly with `--seed`.
-- **Regression traces.** When a trace exposes a bug, it should be replayed on every later run, whatever the seed. quint-mbt-kit saves a failed trace, cut to its first failing step, into a regressions directory you commit, and adds that directory to every run.
-- **Coverage you did not have to write.** Every run reports what the replayed traces exercised, read from the traces alone. With `pool`, Quint generates more traces than the test can afford to replay, and the ones that cover the most are replayed.
+In Quint's MBT, the model generates traces, and a test in your language replays them against the real code. When that test passes, how much does it tell you? Only as much as the traces exercised, and only if a failure, once seen, stays caught. Quint generates good traces; what happens around them (which seed, what to keep after a failure, what was actually covered) is left to each project. quint-mbt-kit fills that gap with ideas property-based testing (PBT) tools have long relied on, applied to Quint traces.
 
-Generating traces, model checking and replaying them stay with [Quint](https://github.com/informalsystems/quint) and your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go), or a hand-written driver). For coverage, declare `observation`s in the model: Quint counts the traces that reach each one, and `requireObservations` turns an unreached or rarely reached one into a failure (Quint itself only warns).
+## Principles
+
+- **Quint does what Quint can do.** Generating traces, counting observations, model checking and deciding whether a sequence of steps is a behaviour of the model all stay with Quint. quint-mbt-kit calls it (`npx @informalsystems/quint@<version>`) and reads what it reports; it never evaluates Quint itself.
+- **Your test replays the traces.** Driving the real code stays with your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go)) or a hand-written driver. The only thing quint-mbt-kit asks of it is to write the names of failed traces to a file, so any language works.
+- **Only what makes passing runs more trustworthy.** An idea from PBT is taken in when it raises confidence in MBT and nothing in Quint or the replay test already provides it.
+
+## What it borrows from property-based testing
+
+| PBT practice | What it guards against | In quint-mbt-kit |
+| --- | --- | --- |
+| New random inputs on each run, with the seed printed for replay | One fixed seed replays the same scenarios forever | `run --new-seed`; rerun any run exactly with `--seed` |
+| Failing examples are saved and always replayed (Hypothesis's database, proptest's regression files) | A bug found once with a random seed is never seen again, and can come back unnoticed | Regression traces, committed and replayed on every run |
+| Shrinking | A long failing trace hides its cause | Cut after the first failure, then remove the steps it did not need; Quint keeps the result a behaviour of the model |
+| Flaky detection (Hypothesis) | Saving a failure that does not repeat | A failed trace is replayed alone several times before it is saved |
+| Saved examples must still be valid | A regression trace written for an older model fails for reasons unrelated to the code | Regression traces are rechecked against the current model before the test runs |
+| Coverage you can see, and minimum coverage (`event`, `cover`) | Passing without ever reaching the case you care about | Coverage read from the traces, `pool` selection, and minimum shares for Quint's `observation`s |
 
 ## Install
 
-Node 22 or later and npm. quint-mbt-kit runs Quint with `npx --yes @informalsystems/quint@<version>`, so npm pins the version from the config and caches it. Run Quint's own commands (`typecheck`, `test`, `verify`) the same way.
+Use Node 22 or later and npm on macOS or Linux. Native Windows is not supported. quint-mbt-kit runs Quint with `npx --yes @informalsystems/quint@<version>`, so npm pins the version from the config and caches it. Run Quint's own commands (`typecheck`, `test`, `verify`) the same way.
 
 ```sh
 git clone https://github.com/senna-lang/quint-mbt-kit.git
@@ -24,6 +37,8 @@ Install the resulting `quint-mbt-kit-0.1.0.tgz` from your project directory with
 ## Configure
 
 `quint-mbt-kit.json` at the repository root. Paths are relative to this file.
+
+Run the kit only with inputs you trust: the replay command is executed locally, and the Quint model and values from regression traces are used to generate executable Quint tests.
 
 ```json
 {
@@ -114,6 +129,8 @@ A test that lists nothing still fails the run, but nothing is saved.
 - A bug in the code: fix it, then commit the saved trace. Every later run replays it.
 - A mistake in the model or the driver: fix that and delete the saved trace.
 - A regression trace that no longer fits a changed model is reported before the test runs (see below): reproduce the scenario with the current model, or delete the trace. quint-mbt-kit does not decide this for you.
+
+A missing or unreadable regressions directory is treated as empty. Make sure your test job can read the committed traces. Saving a different trace with the same seed and trace number can overwrite an existing file; inspect changes in the regressions directory before committing.
 
 ### Rechecking regression traces
 
