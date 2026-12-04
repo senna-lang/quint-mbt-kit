@@ -58,9 +58,10 @@ Install the resulting `quint-mbt-kit-0.1.0.tgz` from your project directory with
 quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command...>
 ```
 
-1. Generates `traces` fresh traces with `quint run --mbt` into a temporary directory, named `trace_<n>.itf.json`.
-2. Copies every `*.itf.json` from `regressions` into it as `regression_<file>`.
-3. Runs the command with `{dir}` in its arguments replaced by that directory, and with these variables set:
+1. Rechecks every committed regression trace against the current model (see below) and stops if one no longer fits.
+2. Generates `traces` fresh traces with `quint run --mbt` into a temporary directory, named `trace_<n>.itf.json`.
+3. Copies every `*.itf.json` from `regressions` into it as `regression_<file>`.
+4. Runs the command with `{dir}` in its arguments replaced by that directory, and with these variables set:
 
    | variable | value |
    | --- | --- |
@@ -98,7 +99,24 @@ A test that lists nothing still fails the run, but nothing is saved.
 
 - A bug in the code: fix it, then commit the saved trace. Every later run replays it.
 - A mistake in the model or the driver: fix that and delete the saved trace.
-- A regression trace that no longer fits a changed model: regenerate the scenario or delete the trace. quint-mbt-kit does not decide this for you.
+- A regression trace that no longer fits a changed model is reported before the test runs (see below): reproduce the scenario with the current model, or delete the trace. quint-mbt-kit does not decide this for you.
+
+### Rechecking regression traces
+
+A regression trace records the states an older model expected. After the model changes, replaying it could fail for a reason that has nothing to do with the code. So before each run, quint-mbt-kit asks Quint to take the trace's steps again:
+
+1. `quint compile --target json` gives `init` and `step`. For each recorded step, it finds the call to the taken action under the `nondet` bindings (for example `open(setupFails)`), and binds the recorded picks with `val`.
+2. Each trace becomes a `run` in a generated module that imports the model, and `quint test --out-itf` runs them all at once.
+3. Each trace is then:
+
+   | verdict | meaning | what happens |
+   | --- | --- | --- |
+   | fits | every step is enabled and Quint reaches the recorded states | replayed as usual |
+   | changed | every step is enabled, but the states differ from step k on | the run stops before the test |
+   | impossible | step k is no longer enabled | the run stops before the test |
+   | not rechecked | the steps could not be written as Quint | reported, then replayed as usual |
+
+Quint decides all of this; quint-mbt-kit only writes the `run`s and reads the result. It needs each action in `step` to be called by name with names or literals as arguments (`open(setupFails)`, `linkArrives`), which is also what Quint's MBT metadata assumes.
 
 ## Coverage
 

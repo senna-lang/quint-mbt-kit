@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,10 +12,11 @@ import { fileURLToPath } from "node:url";
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
-const SPEC = (observation: string) => `module counter {
+const SPEC = (observation: string, add = "all { n < 6, n' = n + k }") => `module counter {
   var n: int
   action init = n' = 0
-  action step = { nondet k = Set(1, 2).oneOf() all { n < 6, n' = n + k } }
+  action add(k: int): bool = ${add}
+  action step = { nondet k = Set(1, 2).oneOf() add(k) }
   val small = n <= 7
   observation reached = ${observation}
 }
@@ -65,6 +66,7 @@ function cli(dir: string, ...args: string[]) {
 
 function replay(dir: string, verdict: string, ...runOptions: string[]) {
   const report = join(dir, `${verdict}.json`);
+  rmSync(report, { force: true });
   const r = cli(dir, "run", "counter", ...runOptions, "--", process.execPath, "replay.mjs", verdict, report);
   const seen = existsSync(report)
     ? (JSON.parse(readFileSync(report, "utf8")) as { dir: string; files: string[]; seed: string })
@@ -152,6 +154,27 @@ test("with a pool, only the traces chosen for coverage are replayed, and coverag
   assert.equal(r.seen!.files.filter((f) => f.startsWith("trace_")).length, 5);
   assert.match(r.stderr, /replaying 5 of 20 generated traces/);
   assert.match(r.stderr, /coverage: action \d+\/\d+, after \d+\/\d+, state \d+\/\d+, when \d+\/\d+, change \d+\/\d+/);
+});
+
+test("committed regression traces are rechecked against the model before the test runs", () => {
+  const dir = project();
+  replay(dir, "six");
+  assert.equal(regressions(dir).length, 1);
+
+  const unchanged = replay(dir, "pass");
+  assert.equal(unchanged.code, 0, unchanged.stderr);
+  assert.match(unchanged.stderr, /1 of 1 regression traces still fit the model/);
+
+  writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 100, n' = n + k + 1 }"));
+  const changed = replay(dir, "pass");
+  assert.equal(changed.code, 1);
+  assert.match(changed.stderr, /0x7_trace_\d+\.itf\.json: the model now reaches other states from step 1/);
+  assert.equal(changed.seen, undefined, "the replay test did not start");
+
+  writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 1, n' = n + k }"));
+  const impossible = replay(dir, "pass");
+  assert.equal(impossible.code, 1);
+  assert.match(impossible.stderr, /0x7_trace_\d+\.itf\.json: step 2 is no longer possible in the model/);
 });
 
 test("configuration and usage mistakes exit with code 2", () => {

@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { type Config, type Corpus, UsageError } from "./config.ts";
 import { count, type ItfTrace, report, select, unitsOf } from "./coverage.ts";
+import { revalidate } from "./model.ts";
 import { capture, inherit, quintCommand } from "./toolchain.ts";
 
 export class CheckFailure extends Error {
@@ -178,6 +179,36 @@ async function shrink(replay: Replay, file: string, doc: Record<string, unknown>
 }
 
 /**
+ * Fails before any replay when a committed regression trace no longer fits the
+ * model: a step is no longer enabled, or the model now reaches other states. Such
+ * a trace would fail the replay test for a reason that has nothing to do with the
+ * code. A trace that cannot be rebuilt as Quint is reported and still replayed.
+ */
+async function checkRegressions(config: Config, corpus: Corpus, files: readonly string[], log: Log): Promise<void> {
+  const traces = [];
+  for (const name of files) {
+    // Regression traces are ITF files quint-mbt-kit saved from Quint's output.
+    const doc = JSON.parse(await readFile(join(corpus.regressions, name), "utf8")) as ItfTrace;
+    traces.push({ name, states: doc.states });
+  }
+  const verdicts = await revalidate(config, corpus, traces);
+  const stale: string[] = [];
+  for (const [name, v] of verdicts) {
+    if (v.kind === "impossible") stale.push(`${name}: step ${v.step} is no longer possible in the model`);
+    else if (v.kind === "changed") stale.push(`${name}: the model now reaches other states from step ${v.step}`);
+    else if (v.kind === "unchecked") log(`regression trace not rechecked against the model: ${name}\n${v.reason}`);
+  }
+  if (stale.length > 0) {
+    throw new CheckFailure(
+      `regression traces that no longer fit the model:\n  ${stale.join("\n  ")}\n` +
+        `delete each one, or reproduce its scenario with the current model and save that instead`,
+    );
+  }
+  const valid = [...verdicts.values()].filter((v) => v.kind === "valid").length;
+  if (files.length > 0) log(`${valid} of ${files.length} regression traces still fit the model`);
+}
+
+/**
  * Provides traces, then runs `command` with `{dir}` in its arguments replaced by
  * the trace directory. Resolves to the command's exit code.
  */
@@ -194,10 +225,11 @@ export async function run(
   if (!SEED.test(seed)) throw new UsageError(`seed must be a decimal or 0x-prefixed hex number, got ${seed}`);
   const replay: Replay = { program, args, seed };
 
+  const regressions = await itfFiles(corpus.regressions);
+  await checkRegressions(config, corpus, regressions, log);
   const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
   log(`${corpus.name}: seed ${seed}`);
   await generate(config, corpus, seed, dir, log);
-  const regressions = await itfFiles(corpus.regressions);
   for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));
   log(`${corpus.traces} fresh and ${regressions.length} regression traces in ${dir}`);
 
