@@ -12,7 +12,22 @@ test("paths are resolved against the config file's directory", () => {
   assert.equal(c.spec, "/repo/m.qnt");
   assert.equal(c.specPath, "m.qnt");
   assert.equal(c.regressions, "/repo/test/regressions");
-  assert.equal(c.requireObservations, false);
+});
+
+test("requireObservations takes yes, one share for every observation, or a share per observation", () => {
+  const req = (v: unknown) => parseConfig(base({ requireObservations: v }), "/repo").corpora.get("c")!.requireObservations;
+  assert.equal(req(undefined), undefined);
+  assert.deepEqual(req(true), { all: 0, byName: {} });
+  assert.deepEqual(req(0.1), { all: 0.1, byName: {} });
+  assert.deepEqual(req({ reached: 0.25 }), { all: 0, byName: { reached: 0.25 } });
+  assert.throws(() => req(1.5), /share above 0 and at most 1/);
+  assert.throws(() => req({ reached: 0 }), /reached must be a share/);
+});
+
+test("a failed trace is replayed alone three times unless reproduce says otherwise", () => {
+  assert.equal(parseConfig(base({}), "/repo").corpora.get("c")!.reproduce, 3);
+  assert.equal(parseConfig(base({ reproduce: 5 }), "/repo").corpora.get("c")!.reproduce, 5);
+  assert.throws(() => parseConfig(base({ reproduce: 0 }), "/repo"), /reproduce must be a positive integer/);
 });
 
 test("flags that shape the trace corpus cannot be set through args", () => {

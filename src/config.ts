@@ -26,8 +26,20 @@ export interface Corpus {
   readonly pool: number | undefined;
   /** Absolute path of the directory holding committed regression traces. */
   readonly regressions: string;
-  /** Fail before the test when an `observation` definition is reached by no trace. */
-  readonly requireObservations: boolean;
+  /**
+   * Fail before the test when an `observation` is reached by too few generated
+   * traces: none at all, or fewer than the share (0 to 1) given for it.
+   */
+  readonly requireObservations: ObservationRequirement | undefined;
+  /** How many times a failed trace is replayed alone before it is trusted. */
+  readonly reproduce: number;
+}
+
+export interface ObservationRequirement {
+  /** Share every observation must reach; 0 means at least one trace. */
+  readonly all: number;
+  /** Shares for particular observations, by name. */
+  readonly byName: Readonly<Record<string, number>>;
 }
 
 export interface Config {
@@ -86,9 +98,9 @@ function parseCorpus(name: string, raw: unknown, dir: string, where: string): Co
   if (pool !== undefined && (typeof pool !== "number" || !Number.isInteger(pool) || pool <= traces)) {
     throw new UsageError(`${where}.pool must be an integer larger than traces`);
   }
-  const requireObservations = c.requireObservations ?? false;
-  if (typeof requireObservations !== "boolean") {
-    throw new UsageError(`${where}.requireObservations must be true or false`);
+  const reproduce = c.reproduce ?? 3;
+  if (typeof reproduce !== "number" || !Number.isInteger(reproduce) || reproduce < 1) {
+    throw new UsageError(`${where}.reproduce must be a positive integer`);
   }
   return {
     name,
@@ -99,8 +111,21 @@ function parseCorpus(name: string, raw: unknown, dir: string, where: string): Co
     traces,
     pool,
     regressions: inside(dir, string(c.regressions, `${where}.regressions`)),
-    requireObservations,
+    requireObservations: observationRequirement(c.requireObservations, `${where}.requireObservations`),
+    reproduce,
   };
+}
+
+function observationRequirement(v: unknown, where: string): ObservationRequirement | undefined {
+  const share = (x: unknown, at: string): number => {
+    if (typeof x !== "number" || !(x > 0 && x <= 1)) throw new UsageError(`${at} must be a share above 0 and at most 1`);
+    return x;
+  };
+  if (v === undefined || v === false) return undefined;
+  if (v === true) return { all: 0, byName: {} };
+  if (typeof v === "number") return { all: share(v, where), byName: {} };
+  const byName = Object.fromEntries(Object.entries(object(v, where)).map(([k, x]) => [k, share(x, `${where}.${k}`)]));
+  return { all: 0, byName };
 }
 
 function inside(dir: string, path: string): string {

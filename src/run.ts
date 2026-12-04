@@ -53,15 +53,30 @@ async function generate(config: Config, corpus: Corpus, seed: string, dir: strin
   if (code !== 0) throw new CheckFailure(`quint run failed for ${corpus.name} with seed ${seed} (exit ${code}):\n${output}`);
   const lines = output.split("\n");
   for (const line of lines) if (/^\[(?:ok|warning)\]|was observed in/.test(line)) log(line);
-  if (corpus.requireObservations) {
+  const required = corpus.requireObservations;
+  if (required) {
     if (!lines.some((l) => l.startsWith("Observations:"))) {
       throw new CheckFailure(
         `${corpus.name}: Quint reported no observations; define \`observation\`s and keep --verbosity at 2 or more`,
       );
     }
-    const missing = lines.map((l) => /^(\S+) was observed in 0 trace/.exec(l)?.[1]).filter((n) => n !== undefined);
-    if (missing.length > 0) {
-      throw new CheckFailure(`${corpus.name}: no trace reached ${missing.join(", ")} with seed ${seed}`);
+    // Quint counts them: "<name> was observed in <n> trace(s) out of <m> explored (<p>%)".
+    const observed = new Map<string, { n: number; m: number }>();
+    for (const l of lines) {
+      const m = /^(\S+) was observed in (\d+) trace\(s\) out of (\d+) explored/.exec(l);
+      if (m) observed.set(m[1]!, { n: Number(m[2]), m: Number(m[3]) });
+    }
+    const short: string[] = [];
+    for (const name of Object.keys(required.byName)) {
+      if (!observed.has(name)) throw new UsageError(`${corpus.name}: requireObservations names ${name}, which Quint did not report`);
+    }
+    for (const [name, { n, m }] of observed) {
+      const min = required.byName[name] ?? required.all;
+      if (n === 0) short.push(`${name} in no trace`);
+      else if (n / m < min) short.push(`${name} in ${n} of ${m} traces, below the required ${min * 100}%`);
+    }
+    if (short.length > 0) {
+      throw new CheckFailure(`${corpus.name}: with seed ${seed}, Quint observed ${short.join("; ")}`);
     }
   }
   const files = await itfFiles(dir);
@@ -149,6 +164,38 @@ const REMOVAL_REPLAYS = 30;
 
 type TraceState = Record<string, unknown>;
 
+/** Replays one trace, edited or not, as the only trace in a scratch directory. */
+interface AloneReplay {
+  fails(states: readonly TraceState[]): Promise<boolean>;
+  readonly replays: number;
+}
+
+function aloneReplay(replay: Replay, file: string, doc: Record<string, unknown>): AloneReplay {
+  let replays = 0;
+  return {
+    get replays() {
+      return replays;
+    },
+    async fails(states) {
+      replays++;
+      const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-alone-"));
+      try {
+        await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
+        return (await capture(replay.program, argsFor(replay, dir), replayEnv(replay, dir))).code !== 0;
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  };
+}
+
+/** How many of `times` replays alone fail. */
+async function failures(alone: AloneReplay, states: readonly TraceState[], times: number): Promise<number> {
+  let failed = 0;
+  for (let i = 0; i < times; i++) if (await alone.fails(states)) failed++;
+  return failed;
+}
+
 /**
  * Shrinks a failed trace in two ways, keeping only what still fails:
  * - cut it after its first failing step. Every prefix of a trace is a behaviour of
@@ -158,33 +205,22 @@ type TraceState = Record<string, unknown>;
  *   smaller. Removing a step changes every later state, so Quint replays each
  *   candidate's remaining steps first (model.ts); only candidates that are still
  *   behaviours of the model, now with the states Quint reached, go to the test.
- * A trace that passes when replayed alone is saved whole.
+ * Each decision rests on one replay, so the caller confirms the result.
  */
 async function shrink(
   config: Config,
   corpus: Corpus,
-  replay: Replay,
+  alone: AloneReplay,
   file: string,
-  doc: Record<string, unknown>,
+  original: readonly TraceState[],
   log: Log,
-): Promise<Record<string, unknown>> {
-  let replays = 0;
-  const fails = async (states: readonly TraceState[]): Promise<boolean> => {
-    replays++;
-    const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-shrink-"));
-    try {
-      await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
-      return (await capture(replay.program, argsFor(replay, dir), replayEnv(replay, dir))).code !== 0;
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
-  };
+): Promise<TraceState[]> {
   const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<TraceState[]> => {
     let lo = 1;
     let hi = states.length;
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      if (await fails(states.slice(0, mid))) hi = mid;
+      if (await alone.fails(states.slice(0, mid))) hi = mid;
       else lo = mid + 1;
     }
     return states.slice(0, hi);
@@ -210,7 +246,7 @@ async function shrink(
         const r = ran.get(String(j));
         if (r?.kind !== "ran") continue;
         if (budget-- <= 0) break;
-        if (await fails(r.states)) {
+        if (await alone.fails(r.states)) {
           accepted = r.states;
           break;
         }
@@ -225,19 +261,15 @@ async function shrink(
     return states;
   };
 
-  const original = doc.states as TraceState[];
-  if (!(await fails(original))) {
-    log(`${file} passes when replayed alone, so it is saved whole`);
-    return doc;
-  }
+  const before = alone.replays;
   const cut = await cutAfterFirstFailure(original);
   const removed = await removeSteps(cut);
   const states = removed.length < cut.length ? await cutAfterFirstFailure(removed) : removed;
   log(
     `${file}: ${original.length - 1} steps → ${cut.length - 1} after the first failure` +
-      ` → ${states.length - 1} without the steps it did not need (${replays} replays)`,
+      ` → ${states.length - 1} without the steps it did not need (${alone.replays - before} replays)`,
   );
-  return { ...doc, states };
+  return states;
 }
 
 /**
@@ -268,6 +300,53 @@ async function checkRegressions(config: Config, corpus: Corpus, files: readonly 
   }
   const valid = [...verdicts.values()].filter((v) => v.kind === "valid").length;
   if (files.length > 0) log(`${valid} of ${files.length} regression traces still fit the model`);
+}
+
+/**
+ * Decides what of a failed trace to save. A regression trace is only worth keeping
+ * if it fails every time it is replayed on its own, so the trace is first replayed
+ * alone `corpus.reproduce` times (like Hypothesis's flaky check): if it never fails
+ * alone, the failure needs the other traces of the run; if it fails only sometimes,
+ * something in the driver or the code is nondeterministic. Neither is saved. A
+ * shrunk trace is confirmed the same way, and the whole trace is kept if it fails
+ * less reliably than the original.
+ */
+async function trustworthy(
+  config: Config,
+  corpus: Corpus,
+  replay: Replay,
+  file: string,
+  doc: Record<string, unknown>,
+  shrinkIt: boolean,
+  log: Log,
+): Promise<Record<string, unknown> | undefined> {
+  const alone = aloneReplay(replay, file, doc);
+  const original = doc.states as TraceState[];
+  const n = corpus.reproduce;
+  const failed = await failures(alone, original, n);
+  if (failed === 0) {
+    log(
+      `${file} passed all ${n} replays on its own, so it is not saved: it fails only together with ` +
+        `other traces; look for state the driver keeps from one trace to the next`,
+    );
+    return undefined;
+  }
+  if (failed < n) {
+    log(
+      `${file} is flaky: replayed on its own it failed ${failed} of ${n} times, so it is not saved; ` +
+        `look for nondeterminism (time, threads, randomness, I/O) in the driver or the code`,
+    );
+    return undefined;
+  }
+  if (!shrinkIt) return doc;
+  const shrunk = await shrink(config, corpus, alone, file, original, log);
+  if (shrunk.length === original.length) return doc;
+  const again = await failures(alone, shrunk, n);
+  if (again < n) {
+    log(`the shrunk ${file} failed ${again} of ${n} replays, so the whole trace is saved instead`);
+    return doc;
+  }
+  return { ...doc, states: shrunk };
 }
 
 /**
@@ -322,8 +401,8 @@ export async function run(
     } else if (first) {
       log(`${fresh.length} fresh traces failed`);
       const doc = JSON.parse(await readFile(join(dir, first), "utf8")) as Record<string, unknown>;
-      const kept = options.shrink ? await shrink(config, corpus, replay, first, doc, log) : doc;
-      log(`saved ${await saveRegression(config, corpus, seed, first, kept)}`);
+      const kept = await trustworthy(config, corpus, replay, first, doc, options.shrink, log);
+      if (kept) log(`saved ${await saveRegression(config, corpus, seed, first, kept)}`);
     }
   }
   log(`traces kept in ${dir}; rerun with --seed ${seed}`);

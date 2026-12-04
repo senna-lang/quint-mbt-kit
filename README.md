@@ -6,7 +6,7 @@ Three things Quint's model-based testing (MBT) tooling leaves to each project, f
 - **Regression traces.** When a trace exposes a bug, it should be replayed on every later run, whatever the seed. quint-mbt-kit saves a failed trace, cut to its first failing step, into a regressions directory you commit, and adds that directory to every run.
 - **Coverage you did not have to write.** Every run reports what the replayed traces exercised, read from the traces alone. With `pool`, Quint generates more traces than the test can afford to replay, and the ones that cover the most are replayed.
 
-Generating traces, model checking and replaying them stay with [Quint](https://github.com/informalsystems/quint) and your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go), or a hand-written driver). For coverage, declare `observation`s in the model: Quint counts the traces that reach each one, and `requireObservations` turns an unreached one into a failure (Quint itself only warns).
+Generating traces, model checking and replaying them stay with [Quint](https://github.com/informalsystems/quint) and your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go), or a hand-written driver). For coverage, declare `observation`s in the model: Quint counts the traces that reach each one, and `requireObservations` turns an unreached or rarely reached one into a failure (Quint itself only warns).
 
 ## Install
 
@@ -35,7 +35,7 @@ Install the resulting `quint-mbt-kit-0.1.0.tgz` from your project directory with
       "seed": "0x5eed",
       "traces": 200,
       "regressions": "test/auth_browser_regressions",
-      "requireObservations": true
+      "requireObservations": { "secondOpenWhileWaiting": 0.05 }
     }
   }
 }
@@ -50,7 +50,8 @@ Install the resulting `quint-mbt-kit-0.1.0.tgz` from your project directory with
 | `traces` | how many fresh traces the replay test gets |
 | `pool` | optional, larger than `traces`. Generate this many and replay the `traces` that cover the most. Raise `--max-samples` in `args` to at least `pool` |
 | `regressions` | directory of committed regression traces |
-| `requireObservations` | optional, default false. Fail before the test when an `observation` is reached by no trace. Quint counts the generated traces, so with `pool` the count is over the pool, not the replayed subset |
+| `requireObservations` | optional. Fail before the test when Quint reports an `observation` reached by too few generated traces. `true`: every observation in at least one trace. A number such as `0.05`: every observation in at least that share of traces (like QuickCheck's `cover`). An object `{ "name": 0.05 }`: that share for the named observations, at least one trace for the rest. Quint counts the generated traces, so with `pool` the count is over the pool, not the replayed subset. A share near what the model reaches can fail with some seeds |
+| `reproduce` | optional, default 3. How many times a failed trace is replayed alone before it is saved (see below) |
 
 ## Run
 
@@ -71,15 +72,23 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
 
 5. If the command succeeds, deletes the directory. If it fails:
    - reports the regression traces that still fail;
-   - unless one of them failed (the bug is already captured), takes the first fresh trace listed in `QUINT_MBT_KIT_FAILED` (one bug usually fails many), shrinks it (below) and saves it to `regressions/<seed>_trace_<n>.itf.json`;
+   - unless one of them failed (the bug is already captured), takes the first fresh trace listed in `QUINT_MBT_KIT_FAILED` (one bug usually fails many), checks that it fails reliably on its own, shrinks it (below) and saves it to `regressions/<seed>_trace_<n>.itf.json`;
    - keeps the directory and prints the seed to rerun with.
+
+   A regression trace is only worth keeping if it fails every time it runs, so the trace is first replayed alone `reproduce` times (like Hypothesis's flaky check):
+
+   | failed alone | meaning | what happens |
+   | --- | --- | --- |
+   | every time | the trace itself shows the failure | shrunk and saved |
+   | never | it fails only with other traces in the same run: the driver probably keeps state from one trace to the next | reported, not saved |
+   | sometimes | flaky: something in the driver or the code is nondeterministic (time, threads, randomness, I/O) | reported, not saved |
 
    Shrinking replays the one trace alone, and keeps a change only if the test still fails:
 
    1. **Cut after the first failure.** Every prefix of a trace is a behaviour of the model, and a replay that fails at step k fails for every prefix that reaches k, so a binary search over the prefix length finds k in about log2(steps) replays.
    2. **Remove steps it did not need.** Windows of the middle steps are removed, half of them first, then smaller (as in delta debugging). Removing a step changes every later state, so Quint first takes each candidate's remaining steps (the same mechanism as [rechecking](#rechecking-regression-traces)); only candidates that are still behaviours of the model, with the states Quint reached, go to the test. At most 30 replays are spent here. Then step 1 runs again.
 
-   The recorded `nondet` picks are kept as they are, so a smaller value is never tried. A trace that passes alone (the failure depended on other traces, or is flaky) is saved whole. `--no-shrink` skips shrinking.
+   The recorded `nondet` picks are kept as they are, so a smaller value is never tried. Each shrinking decision rests on one replay, so the shrunk trace is replayed `reproduce` times again; if it does not fail every time, the whole trace is saved instead. `--no-shrink` skips shrinking.
 
 The command's exit code is returned. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed, original file).
 
@@ -149,7 +158,7 @@ These units are generic, so they cannot see scenarios that combine several value
 quint-mbt-kit coverage <dir>   # report the coverage of the ITF traces in a directory
 ```
 
-Exit codes: 0 success, 1 a failed Quint run or unreached observation, 2 a usage or configuration error; `run` otherwise returns the command's code.
+Exit codes: 0 success, 1 a failed Quint run or an observation reached by too few traces, 2 a usage or configuration error; `run` otherwise returns the command's code.
 
 ## Example CI
 

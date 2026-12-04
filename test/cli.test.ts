@@ -26,17 +26,22 @@ const SPEC = (observation: string, add = "all { n < 6, n' = n + k, flag' = flag 
 `;
 
 // Stand-in replay test. argv: <verdict> <report file>
-//   pass   : exit 0
-//   six    : traces that reach n == 6 fail, are listed in $QUINT_MBT_KIT_FAILED, and fail the run
-//   silent : exit 1 without listing anything
+//   pass     : exit 0
+//   six      : traces that reach n == 6 fail, are listed in $QUINT_MBT_KIT_FAILED, and fail the run
+//   together : like six, but only when it is given more than one trace
+//   flaky    : like six, but only on every other invocation
+//   silent   : exit 1 without listing anything
 // It writes the trace files it was given to <report file>.
 const REPLAY = `import fs from "node:fs";
 const [verdict, report] = process.argv.slice(2);
 const dir = process.env.QUINT_MBT_KIT_TRACES;
 const files = fs.readdirSync(dir).filter((f) => f.endsWith(".itf.json"));
 fs.writeFileSync(report, JSON.stringify({ dir, files, seed: process.env.QUINT_MBT_KIT_SEED }));
+const invocation = (fs.existsSync(report + ".n") ? Number(fs.readFileSync(report + ".n", "utf8")) : 0) + 1;
+fs.writeFileSync(report + ".n", String(invocation));
 const reachesSix = (f) => JSON.parse(fs.readFileSync(dir + "/" + f, "utf8")).states.some((s) => s.n["#bigint"] === "6");
-const failed = verdict === "six" ? files.filter(reachesSix) : [];
+const failing = verdict === "six" || (verdict === "together" && files.length > 1) || (verdict === "flaky" && invocation % 2 === 1);
+const failed = failing ? files.filter(reachesSix) : [];
 if (verdict !== "silent") for (const f of failed) fs.appendFileSync(process.env.QUINT_MBT_KIT_FAILED, f + "\\n");
 process.exit(verdict === "silent" || failed.length > 0 ? 1 : 0);
 `;
@@ -129,7 +134,8 @@ test("with --no-shrink the failed trace is saved whole", () => {
   assert.equal(r.code, 1);
   const [saved] = regressions(dir);
   const doc = JSON.parse(readFileSync(join(dir, "regressions", saved!), "utf8"));
-  const original = JSON.parse(readFileSync(join(r.seen!.dir, saved!.slice("0x7_".length)), "utf8"));
+  const kept = /traces kept in (\S+);/.exec(r.stderr)![1]!;
+  const original = JSON.parse(readFileSync(join(kept, saved!.slice("0x7_".length)), "utf8"));
   assert.equal(doc.states.length, original.states.length);
   assert.doesNotMatch(r.stderr, /after the first failure/);
 });
@@ -148,8 +154,37 @@ test("with requireObservations, an observation no trace reaches stops the run be
   const dir = project({ requireObservations: true }, "n == 100");
   const r = replay(dir, "pass");
   assert.equal(r.code, 1);
-  assert.match(r.stderr, /no trace reached reached with seed 0x7/);
+  assert.match(r.stderr, /with seed 0x7, Quint observed reached in no trace/);
   assert.equal(r.seen, undefined, "the replay test did not start");
+});
+
+test("an observation reached by fewer traces than its required share stops the run before the test", () => {
+  const strict = replay(project({ requireObservations: 0.99 }), "pass");
+  assert.equal(strict.code, 1);
+  assert.match(strict.stderr, /Quint observed reached in \d+ of 20 traces, below the required 99%/);
+  assert.equal(strict.seen, undefined);
+
+  const lenient = replay(project({ requireObservations: { reached: 0.05 } }), "pass");
+  assert.equal(lenient.code, 0, lenient.stderr);
+
+  const unknown = replay(project({ requireObservations: { nowhere: 0.5 } }), "pass");
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.stderr, /requireObservations names nowhere, which Quint did not report/);
+});
+
+test("a failure that does not repeat when the trace is replayed alone is reported, not saved", () => {
+  const together = project();
+  const t = replay(together, "together");
+  assert.equal(t.code, 1);
+  assert.match(t.stderr, /passed all 3 replays on its own, so it is not saved: it fails only together with other traces/);
+  assert.deepEqual(regressions(together), []);
+
+  const flaky = project();
+  const f = replay(flaky, "flaky");
+  assert.equal(f.code, 1);
+  assert.match(f.stderr, /is flaky: replayed on its own it failed 1 of 3 times, so it is not saved/);
+  assert.deepEqual(regressions(flaky), []);
+  assert.match(f.stderr, /rerun with --seed 0x7/);
 });
 
 test("with a pool, only the traces chosen for coverage are replayed, and coverage is reported", () => {
