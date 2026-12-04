@@ -1,0 +1,144 @@
+# quint-mbt-kit
+
+Three things Quint's model-based testing (MBT) tooling leaves to each project, for replay tests in any language:
+
+- **Seed rotation.** Generating traces with one fixed seed replays the same scenarios forever. `run --new-seed` generates with a fresh seed and prints it, so a scheduled job explores new scenarios and any failure can be rerun exactly with `--seed`.
+- **Regression traces.** When a trace exposes a bug, it should be replayed on every later run, whatever the seed. quint-mbt-kit saves a failed trace, cut to its first failing step, into a regressions directory you commit, and adds that directory to every run.
+- **Coverage you did not have to write.** Every run reports what the replayed traces exercised, read from the traces alone. With `pool`, Quint generates more traces than the test can afford to replay, and the ones that cover the most are replayed.
+
+Generating traces, model checking and replaying them stay with [Quint](https://github.com/informalsystems/quint) and your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go), or a hand-written driver). For coverage, declare `observation`s in the model: Quint counts the traces that reach each one, and `requireObservations` turns an unreached one into a failure (Quint itself only warns).
+
+## Install
+
+Node 22 or later and npm. quint-mbt-kit runs Quint with `npx --yes @informalsystems/quint@<version>`, so npm pins the version from the config and caches it. Run Quint's own commands (`typecheck`, `test`, `verify`) the same way.
+
+```sh
+git clone https://github.com/senna-lang/quint-mbt-kit.git
+cd quint-mbt-kit
+npm ci
+npm pack
+```
+
+Install the resulting `quint-mbt-kit-0.1.0.tgz` from your project directory with `npm install --save-dev /path/to/quint-mbt-kit-0.1.0.tgz`. Then run `npx quint-mbt-kit`. The package is not published on npm.
+
+## Configure
+
+`quint-mbt-kit.json` at the repository root. Paths are relative to this file.
+
+```json
+{
+  "quint": "0.35.0",
+  "corpora": {
+    "auth-browser": {
+      "spec": "specs/authBrowser.qnt",
+      "args": ["--invariant", "AllInvariants", "--max-samples", "200", "--max-steps", "25"],
+      "seed": "0x5eed",
+      "traces": 200,
+      "regressions": "test/auth_browser_regressions",
+      "requireObservations": true
+    }
+  }
+}
+```
+
+| field | meaning |
+| --- | --- |
+| `quint` | exact Quint version |
+| `spec` | the specification |
+| `args` | extra `quint run` arguments. `--seed`, `--n-traces`, `--out-itf` and `--mbt` are set by quint-mbt-kit and rejected here |
+| `seed` | the seed used unless `run` is given `--seed` or `--new-seed` |
+| `traces` | how many fresh traces the replay test gets |
+| `pool` | optional, larger than `traces`. Generate this many and replay the `traces` that cover the most. Raise `--max-samples` in `args` to at least `pool` |
+| `regressions` | directory of committed regression traces |
+| `requireObservations` | optional, default false. Fail before the test when an `observation` is reached by no trace. Quint counts the generated traces, so with `pool` the count is over the pool, not the replayed subset |
+
+## Run
+
+```sh
+quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command...>
+```
+
+1. Generates `traces` fresh traces with `quint run --mbt` into a temporary directory, named `trace_<n>.itf.json`.
+2. Copies every `*.itf.json` from `regressions` into it as `regression_<file>`.
+3. Runs the command with `{dir}` in its arguments replaced by that directory, and with these variables set:
+
+   | variable | value |
+   | --- | --- |
+   | `QUINT_MBT_KIT_TRACES` | the trace directory |
+   | `QUINT_MBT_KIT_FAILED` | a file the test appends failed trace file names to, one per line |
+   | `QUINT_MBT_KIT_SEED` | the seed |
+
+4. If the command succeeds, deletes the directory. If it fails:
+   - reports the regression traces that still fail;
+   - unless one of them failed (the bug is already captured), takes the first fresh trace listed in `QUINT_MBT_KIT_FAILED` (one bug usually fails many), cuts it to its first failing step and saves it to `regressions/<seed>_trace_<n>.itf.json`;
+   - keeps the directory and prints the seed to rerun with.
+
+   Cutting relies on two facts: every prefix of a trace is a behaviour of the model, and a replay that fails at step k fails for every prefix that reaches k. quint-mbt-kit binary-searches the prefix length, replaying the one trace alone about log2(steps) times. A trace that passes alone (the failure depended on other traces, or is flaky) is saved whole. `--no-shrink` skips this.
+
+The command's exit code is returned. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed, original file).
+
+### What the test has to do
+
+Replay every `*.itf.json` in the directory, and when a trace fails, append its file name to `$QUINT_MBT_KIT_FAILED`. Go, for example:
+
+```go
+if err := replay(file); err != nil {
+    if list := os.Getenv("QUINT_MBT_KIT_FAILED"); list != "" {
+        f, _ := os.OpenFile(list, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+        fmt.Fprintln(f, filepath.Base(file))
+        f.Close()
+    }
+    t.Fatal(err)
+}
+```
+
+A test that lists nothing still fails the run, but nothing is saved.
+
+### After a failure
+
+- A bug in the code: fix it, then commit the saved trace. Every later run replays it.
+- A mistake in the model or the driver: fix that and delete the saved trace.
+- A regression trace that no longer fits a changed model: regenerate the scenario or delete the trace. quint-mbt-kit does not decide this for you.
+
+## Coverage
+
+Read from the ITF traces; the model needs no changes.
+
+| unit | meaning |
+| --- | --- |
+| `action A` | A was taken |
+| `after A → B` | B was taken right after A |
+| `state p=v` | a boolean or variant at path `p` held `v` (collection members use `[*]`) |
+| `when A: p=v` | A was taken while the boolean or variant at `p` held `v` |
+| `change A: p u → v` | A changed the boolean or variant at `p` from `u` to `v` |
+
+Integers and strings are left out, as their domains are open. `mbt::nondetPicks` is left out because Quint records every `nondet` of `step` on every step, including the ones the taken action ignores, so a pick says nothing about the action.
+
+Each run prints the units per kind and the units reached by at most two replayed traces; with `pool`, it also prints the pool's counts, which tell whether a rare unit is rare in the model's random walk (raise `pool` or `--max-steps`) or was simply not selected. `coverage.json` in the trace directory holds every count.
+
+Selection is greedy: each pick is the trace whose units are least covered so far (a unit seen c times is worth 1/(c+1)), favoring traces that add new or rarely seen units. The replay budget can leave some pool units uncovered. It is deterministic, so `--seed` reproduces the same replayed set.
+
+These units are generic, so they cannot see scenarios that combine several values, or that depend on which `nondet` value an action used. Declare those as `observation`s.
+
+## Coverage of existing traces
+
+```sh
+quint-mbt-kit coverage <dir>   # report the coverage of the ITF traces in a directory
+```
+
+Exit codes: 0 success, 1 a failed Quint run or unreached observation, 2 a usage or configuration error; `run` otherwise returns the command's code.
+
+## Example CI
+
+```yaml
+# every pull request: fixed seed plus regressions
+- run: npx quint-mbt-kit run auth-browser -- flutter test --dart-define=TRACES={dir} test/auth_browser_mbt_test.dart
+# weekly: a new seed each time
+- run: npx quint-mbt-kit run auth-browser --new-seed -- flutter test --dart-define=TRACES={dir} test/auth_browser_mbt_test.dart
+```
+
+On CI, upload the regressions directory when the job fails so the saved traces can be committed.
+
+## License
+
+Apache License 2.0.

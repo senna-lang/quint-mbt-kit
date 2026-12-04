@@ -1,0 +1,237 @@
+// `run`: generate fresh traces with the configured seed (or a new one), add the
+// committed regression traces, and run the replay test on all of them. When the
+// test fails and lists the fresh traces that failed in $QUINT_MBT_KIT_FAILED, one
+// of them is cut to its first failing step and saved into the regressions
+// directory, so that once committed every later run replays it whatever the seed.
+// With `pool`, Quint generates that many traces and only the `traces` that cover
+// the most are replayed (see coverage.ts).
+
+import { randomBytes } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { type Config, type Corpus, UsageError } from "./config.ts";
+import { count, type ItfTrace, report, select, unitsOf } from "./coverage.ts";
+import { capture, inherit, quintCommand } from "./toolchain.ts";
+
+export class CheckFailure extends Error {
+  override name = "CheckFailure";
+}
+
+type Log = (line: string) => void;
+
+const SEED = /^(?:0x[0-9a-fA-F]+|\d+)$/;
+const TRACE_FILE = /^trace_(\d+)\.itf\.json$/;
+const REGRESSION_PREFIX = "regression_";
+/** `#meta` fields that change between identical runs or machines. */
+const VOLATILE_META = ["description", "timestamp", "source"];
+
+export function newSeed(): string {
+  return `0x${randomBytes(8).toString("hex")}`;
+}
+
+/**
+ * Runs `quint run --mbt` into `dir`, keeping `corpus.traces` of them, and reports
+ * their coverage. Fails on a Quint error or, if required, an unreached observation.
+ */
+async function generate(config: Config, corpus: Corpus, seed: string, dir: string, log: Log): Promise<void> {
+  const { code, output } = await capture(
+    ...quintCommand(config.quint, [
+      "run",
+      corpus.spec,
+      ...corpus.args,
+      "--mbt",
+      "--seed",
+      seed,
+      "--n-traces",
+      String(corpus.pool ?? corpus.traces),
+      "--out-itf",
+      join(dir, "trace_{seq}.itf.json"),
+    ]),
+  );
+  if (code !== 0) throw new CheckFailure(`quint run failed for ${corpus.name} with seed ${seed} (exit ${code}):\n${output}`);
+  const lines = output.split("\n");
+  for (const line of lines) if (/^\[(?:ok|warning)\]|was observed in/.test(line)) log(line);
+  if (corpus.requireObservations) {
+    if (!lines.some((l) => l.startsWith("Observations:"))) {
+      throw new CheckFailure(
+        `${corpus.name}: Quint reported no observations; define \`observation\`s and keep --verbosity at 2 or more`,
+      );
+    }
+    const missing = lines.map((l) => /^(\S+) was observed in 0 trace/.exec(l)?.[1]).filter((n) => n !== undefined);
+    if (missing.length > 0) {
+      throw new CheckFailure(`${corpus.name}: no trace reached ${missing.join(", ")} with seed ${seed}`);
+    }
+  }
+  const files = await itfFiles(dir);
+  const units = await unitsIn(dir, files);
+  if (corpus.pool === undefined) {
+    const counts = count(units);
+    log(report(counts, undefined));
+    await writeFile(join(dir, COVERAGE_FILE), JSON.stringify({ replayed: Object.fromEntries(counts) }, null, 2));
+    return;
+  }
+  const picked = new Set(select(units, corpus.traces));
+  for (const [i, file] of files.entries()) if (!picked.has(i)) await rm(join(dir, file));
+  const poolCounts = count(units);
+  const counts = count([...picked].map((i) => units[i]!));
+  log(`replaying ${picked.size} of ${files.length} generated traces, chosen for coverage`);
+  log(report(counts, poolCounts));
+  await writeFile(
+    join(dir, COVERAGE_FILE),
+    JSON.stringify({ replayed: Object.fromEntries(counts), pool: Object.fromEntries(poolCounts) }, null, 2),
+  );
+}
+
+const COVERAGE_FILE = "coverage.json";
+
+async function unitsIn(dir: string, files: readonly string[]): Promise<Set<string>[]> {
+  const units: Set<string>[] = [];
+  // Quint wrote these files, so their shape is the ITF it documents.
+  for (const file of files) units.push(unitsOf(JSON.parse(await readFile(join(dir, file), "utf8")) as ItfTrace));
+  return units;
+}
+
+/** Prints the coverage of the traces already in `dir`. */
+export async function coverageOf(dir: string, log: Log): Promise<void> {
+  const files = await itfFiles(dir);
+  if (files.length === 0) throw new UsageError(`no *.itf.json files in ${dir}`);
+  log(`${files.length} traces`);
+  log(report(count(await unitsIn(dir, files)), undefined));
+}
+
+async function itfFiles(dir: string): Promise<string[]> {
+  const names = await readdir(dir).catch(() => []);
+  return names.filter((n) => n.endsWith(".itf.json")).sort();
+}
+
+/** Saves a failed fresh trace under the regressions directory, recording where it came from. */
+async function saveRegression(
+  config: Config,
+  corpus: Corpus,
+  seed: string,
+  file: string,
+  doc: Record<string, unknown>,
+): Promise<string> {
+  const meta = Object.fromEntries(
+    Object.entries((doc["#meta"] ?? {}) as Record<string, unknown>).filter(([k]) => !VOLATILE_META.includes(k)),
+  );
+  meta["quint-mbt-kit"] = { quint: config.quint, spec: corpus.specPath, seed, trace: file };
+  await mkdir(corpus.regressions, { recursive: true });
+  const target = join(corpus.regressions, `${seed}_${file}`);
+  await writeFile(target, `${JSON.stringify({ ...doc, "#meta": meta }, null, 2)}\n`);
+  return target;
+}
+
+/** The test command and the environment every invocation of it gets. */
+interface Replay {
+  readonly program: string;
+  readonly args: readonly string[];
+  readonly seed: string;
+}
+
+const FAILED_LIST = "failed.txt";
+
+function replayEnv(replay: Replay, dir: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    QUINT_MBT_KIT_TRACES: dir,
+    QUINT_MBT_KIT_FAILED: join(dir, FAILED_LIST),
+    QUINT_MBT_KIT_SEED: replay.seed,
+  };
+}
+
+const argsFor = (replay: Replay, dir: string) => replay.args.map((a) => a.replaceAll("{dir}", dir));
+
+/**
+ * Cuts a failed trace to its shortest failing prefix. Every prefix of a trace is
+ * itself a behaviour of the model, and a replay that fails at step k fails for
+ * every prefix that reaches k, so a binary search over the prefix length finds
+ * the first failing step with about log2(steps) replays of that one trace.
+ */
+async function shrink(replay: Replay, file: string, doc: Record<string, unknown>, log: Log): Promise<Record<string, unknown>> {
+  const states = doc.states as unknown[];
+  let replays = 0;
+  const fails = async (length: number): Promise<boolean> => {
+    replays++;
+    const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-shrink-"));
+    try {
+      await writeFile(join(dir, file), JSON.stringify({ ...doc, states: states.slice(0, length) }));
+      return (await capture(replay.program, argsFor(replay, dir), replayEnv(replay, dir))).code !== 0;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
+  if (!(await fails(states.length))) {
+    log(`${file} passes when replayed alone, so it is saved whole`);
+    return doc;
+  }
+  let lo = 1;
+  let hi = states.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (await fails(mid)) hi = mid;
+    else lo = mid + 1;
+  }
+  log(`${file} first fails at step ${hi - 1} of ${states.length - 1} (${replays} replays to find it)`);
+  return { ...doc, states: states.slice(0, hi) };
+}
+
+/**
+ * Provides traces, then runs `command` with `{dir}` in its arguments replaced by
+ * the trace directory. Resolves to the command's exit code.
+ */
+export async function run(
+  config: Config,
+  corpus: Corpus,
+  command: readonly string[],
+  options: { readonly seed: string; readonly shrink: boolean },
+  log: Log,
+): Promise<number> {
+  const [program, ...args] = command;
+  const { seed } = options;
+  if (program === undefined) throw new UsageError("run needs a command after --");
+  if (!SEED.test(seed)) throw new UsageError(`seed must be a decimal or 0x-prefixed hex number, got ${seed}`);
+  const replay: Replay = { program, args, seed };
+
+  const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
+  log(`${corpus.name}: seed ${seed}`);
+  await generate(config, corpus, seed, dir, log);
+  const regressions = await itfFiles(corpus.regressions);
+  for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));
+  log(`${corpus.traces} fresh and ${regressions.length} regression traces in ${dir}`);
+
+  const code = await inherit(program, argsFor(replay, dir), replayEnv(replay, dir));
+  if (code === 0) {
+    await rm(dir, { recursive: true, force: true });
+    return 0;
+  }
+
+  const reported = await readFile(join(dir, FAILED_LIST), "utf8").catch(() => undefined);
+  if (reported === undefined) {
+    log(`the test listed no failed traces in $QUINT_MBT_KIT_FAILED, so none were saved`);
+  } else {
+    const names = new Set(reported.split("\n").map((l) => basename(l.trim())).filter((l) => l !== ""));
+    const fresh: string[] = [];
+    let regressionFailed = false;
+    for (const name of names) {
+      if (name.startsWith(REGRESSION_PREFIX)) {
+        regressionFailed = true;
+        log(`regression trace still fails: ${name.slice(REGRESSION_PREFIX.length)}`);
+      } else if (!TRACE_FILE.test(name)) log(`ignored unknown trace in $QUINT_MBT_KIT_FAILED: ${name}`);
+      else fresh.push(name);
+    }
+    // One failing run usually shows one bug in many traces; keep one, cut to where it first fails.
+    const first = fresh.sort((a, b) => Number(TRACE_FILE.exec(a)![1]) - Number(TRACE_FILE.exec(b)![1]))[0];
+    if (first && regressionFailed) {
+      log(`${fresh.length} fresh traces failed too; none saved, since a committed regression trace already fails`);
+    } else if (first) {
+      log(`${fresh.length} fresh traces failed`);
+      const doc = JSON.parse(await readFile(join(dir, first), "utf8")) as Record<string, unknown>;
+      const kept = options.shrink ? await shrink(replay, first, doc, log) : doc;
+      log(`saved ${await saveRegression(config, corpus, seed, first, kept)}`);
+    }
+  }
+  log(`traces kept in ${dir}; rerun with --seed ${seed}`);
+  return code;
+}

@@ -1,0 +1,26 @@
+{
+  "name": "quint-mbt-kit",
+  "version": "0.1.0",
+  "description": "Rotate seeds for Quint model-based tests and keep the traces that caught bugs as regression tests, for replay tests in any language",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "quint-mbt-kit": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "test": "node --test 'test/**/*.test.ts'",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "typescript": "^7.0.2"
+  }
+}
