@@ -14,9 +14,10 @@ Commands:
   run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command...>
                              generate fresh traces, add the regression traces, then run
                              the command with {dir} replaced by the trace directory.
-                             One failed fresh trace the command lists in $QUINT_MBT_KIT_FAILED
-                             is cut to its first failing step (unless --no-shrink) and saved
-                             to the corpus's regressions directory.
+                             A repeatably failing fresh trace can be shrunk (unless --no-shrink)
+                             and saved to the corpus's regressions directory. Reporting failed
+                             names in $QUINT_MBT_KIT_FAILED is optional; without names from the
+                             batch, up to 10 traces are probed in isolation.
 
 The config file defaults to ./${CONFIG_FILE}.`;
 

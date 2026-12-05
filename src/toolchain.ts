@@ -25,11 +25,16 @@ export function capture(command: string, args: readonly string[], env?: NodeJS.P
   return promise;
 }
 
-/** Runs a command with the terminal attached and resolves to its exit code. */
-export function inherit(command: string, args: readonly string[], env?: NodeJS.ProcessEnv): Promise<number> {
-  const { promise, resolve, reject } = Promise.withResolvers<number>();
-  const child = spawn(command, args, { stdio: "inherit", env: env ?? process.env });
+/** Runs without capturing output. Signal termination has no exit code. */
+export function runExitCode(
+  command: string,
+  args: readonly string[],
+  stdio: "inherit" | "ignore",
+  env?: NodeJS.ProcessEnv,
+): Promise<number | null> {
+  const { promise, resolve, reject } = Promise.withResolvers<number | null>();
+  const child = spawn(command, args, { stdio, env: env ?? process.env });
   child.on("error", reject);
-  child.on("close", (code) => resolve(code ?? 1));
+  child.on("close", (code) => resolve(code));
   return promise;
 }
