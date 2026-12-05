@@ -2,7 +2,13 @@
 
 Make passing model-based tests (MBT) with [Quint](https://github.com/informalsystems/quint) mean more.
 
-In Quint's MBT, the model generates traces, and a test in your language replays them against the real code. When that test passes, how much does it tell you? Only as much as the traces exercised, and only if a failure, once seen, stays caught. Quint generates good traces; what happens around them (which seed, what to keep after a failure, what was actually covered) is left to each project. quint-mbt-kit fills that gap with ideas property-based testing (PBT) tools have long relied on, applied to Quint traces.
+In Quint's model-based testing (MBT), the model defines the expected behavior and your replay test compares it with the real code. The kit brings practices from property-based testing (PBT) to that workflow: vary the seed to explore new cases, shorten failures, and keep reproducible failures as regression tests. Quint still defines what counts as correct.
+
+## When to use it
+
+A few fixed regression traces may be all you need. The kit is useful when the order of operations matters and there are too many combinations to write by hand. For example, a fixed suite might test a retry and a timeout separately but never a retry followed by a timeout. Running with new seeds explores different sequences, and the coverage report shows which actions, action pairs, and modeled states the selected traces exercised.
+
+If a new trace exposes a reproducible failure, the kit can shorten it to make it easier to investigate. Commit the saved trace after fixing the bug, and future runs will replay that case even when the seed changes.
 
 ## Principles
 
@@ -16,10 +22,34 @@ In Quint's MBT, the model generates traces, and a test in your language replays 
 | --- | --- | --- |
 | New random inputs on each run, with the seed printed for replay | One fixed seed replays the same scenarios forever | `run --new-seed`; rerun any run exactly with `--seed` |
 | Failing examples are saved and always replayed (Hypothesis's database, proptest's regression files) | A bug found once with a random seed is never seen again, and can come back unnoticed | Regression traces, committed and replayed on every run |
-| Shrinking | A long failing trace hides its cause | Cut after the first failure, then remove the steps it did not need; Quint keeps the result a behaviour of the model |
+| Shrinking | A long failing trace hides its cause | Remove steps while keeping a model-valid trace that still fails. The recorded input values are not changed. |
 | Flaky detection (Hypothesis) | Saving a failure that does not repeat | A failed trace is replayed alone several times before it is saved |
 | Saved examples must still be valid | A regression trace written for an older model fails for reasons unrelated to the code | Regression traces are rechecked against the current model before the test runs |
 | Coverage you can see, and minimum coverage (`event`, `cover`) | Passing without ever reaching the case you care about | Coverage read from the traces, `pool` selection, and minimum shares for Quint's `observation`s |
+
+## Where the kit fits
+
+Run the kit instead of invoking your replay test directly. It starts Quint and then runs your existing test command with the trace directory.
+
+```mermaid
+sequenceDiagram
+    participant U as Developer or CI
+    participant K as quint-mbt-kit
+    participant Q as Quint CLI
+    participant T as Replay test (e.g. go test)
+    U->>K: quint-mbt-kit run lru -- go test
+    K->>Q: quint run --mbt
+    Q-->>K: Fresh ITF traces
+    K->>T: Run tests with fresh and saved traces
+    Note over T: The driver calls the implementation<br/>and the replay test compares the results
+    T-->>K: Exit status and any reported failed filenames
+    opt A fresh failure reproduces on its own
+        K->>K: Shorten and save the regression trace
+    end
+    K-->>U: Test exit status
+```
+
+The test reads the directory from `QUINT_MBT_KIT_TRACES`. It can append failed filenames to `QUINT_MBT_KIT_FAILED` to let the kit skip searching for the failure. The kit does not call your implementation directly.
 
 ## Install
 
