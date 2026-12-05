@@ -30,20 +30,66 @@ const SPEC = (observation: string, add = "all { n < 6, n' = n + k, flag' = flag 
 //   six      : traces that reach n == 6 fail, are listed in $QUINT_MBT_KIT_FAILED, and fail the run
 //   together : like six, but only when it is given more than one trace
 //   flaky    : like six, but only on every other invocation
-//   silent   : exit 1 without listing anything
-// It writes the trace files it was given to <report file>.
+//   silent-six : like six, but does not report failed filenames
+//   startup    : exit 7 regardless of which traces are present
+//   blank      : write a blank report and fail only on the batch
+//   invalid    : report nonexistent trace names and fail only on the batch
+//   different  : fail the batch and its first listed trace with different nonzero codes
+//   fallback-candidate : fail the batch, the first trace once, and the second trace consistently
+//   fallback-prefix    : fail the batch and the first trace, with a different exit for longer proper prefixes
+//   signal-batch     : terminate the batch with SIGTERM; the first sorted trace exits 1 alone
+//   signal-singleton : exit 1 on the batch; terminate the first sorted trace with SIGTERM alone
+// Each invocation records the trace files and directory it was given.
 const REPLAY = `import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 const [verdict, report] = process.argv.slice(2);
 const dir = process.env.QUINT_MBT_KIT_TRACES;
 const files = fs.readdirSync(dir).filter((f) => f.endsWith(".itf.json"));
-fs.writeFileSync(report, JSON.stringify({ dir, files, seed: process.env.QUINT_MBT_KIT_SEED }));
+fs.appendFileSync(report, JSON.stringify({ dir, files, seed: process.env.QUINT_MBT_KIT_SEED }) + "\\n");
 const invocation = (fs.existsSync(report + ".n") ? Number(fs.readFileSync(report + ".n", "utf8")) : 0) + 1;
 fs.writeFileSync(report + ".n", String(invocation));
 const reachesSix = (f) => JSON.parse(fs.readFileSync(dir + "/" + f, "utf8")).states.some((s) => s.n["#bigint"] === "6");
-const failing = verdict === "six" || (verdict === "together" && files.length > 1) || (verdict === "flaky" && invocation % 2 === 1);
-const failed = failing ? files.filter(reachesSix) : [];
-if (verdict !== "silent") for (const f of failed) fs.appendFileSync(process.env.QUINT_MBT_KIT_FAILED, f + "\\n");
-process.exit(verdict === "silent" || failed.length > 0 ? 1 : 0);
+if (verdict === "startup") process.exit(7);
+if (verdict === "blank" || verdict === "invalid") {
+  if (files.length === 1) process.exit(0);
+  fs.writeFileSync(process.env.QUINT_MBT_KIT_FAILED, verdict === "blank" ? " \\n\\n" : "trace_99999.itf.json\\nregression_nonexistent.itf.json\\n");
+  process.exit(8);
+}
+if (verdict === "different") {
+  if (files.length > 1) process.exit(9);
+  const batch = JSON.parse(fs.readFileSync(report, "utf8").split("\\n", 1)[0]);
+  process.exit(files[0] === batch.files[0] ? 10 : 0);
+}
+if (verdict === "fallback-candidate" || verdict === "fallback-prefix") {
+  if (files.length > 1) process.exit(7);
+  const batch = JSON.parse(fs.readFileSync(report, "utf8").split("\\n", 1)[0]);
+  const [first, second] = batch.files.sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  const [file] = files;
+  if (verdict === "fallback-candidate") {
+    process.exit(file === second || (file === first && invocation === 2) ? 7 : 0);
+  }
+  if (file !== first) process.exit(0);
+  const original = JSON.parse(fs.readFileSync(batch.dir + "/" + file, "utf8")).states;
+  const states = JSON.parse(fs.readFileSync(dir + "/" + file, "utf8")).states;
+  if (states.length === 1) process.exit(0);
+  if ((states.length === 2 && isDeepStrictEqual(states, original.slice(0, 2))) ||
+      (states.length === original.length && isDeepStrictEqual(states, original))) process.exit(7);
+  process.exit(8);
+}
+if (verdict === "signal-batch" || verdict === "signal-singleton") {
+  const isBatch = files.length > 1;
+  if (!isBatch) {
+    const batch = JSON.parse(fs.readFileSync(report, "utf8").split("\\n", 1)[0]);
+    if (files[0] !== batch.files.sort()[0]) process.exit(0);
+  }
+  if (isBatch === (verdict === "signal-batch")) process.kill(process.pid, "SIGTERM");
+  else process.exit(1);
+} else {
+  const failing = verdict === "six" || verdict === "silent-six" || (verdict === "together" && files.length > 1) || (verdict === "flaky" && invocation % 2 === 1);
+  const failed = failing ? files.filter(reachesSix) : [];
+  if (verdict !== "silent-six") for (const f of failed) fs.appendFileSync(process.env.QUINT_MBT_KIT_FAILED, f + "\\n");
+  process.exit(failed.length > 0 ? (verdict === "silent-six" ? 7 : 1) : 0);
+}
 `;
 
 function project(corpus: Record<string, unknown> = {}, observation = "n == 6"): string {
@@ -76,11 +122,17 @@ function replay(dir: string, verdict: string, ...runOptions: string[]) {
   const report = join(dir, `${verdict}.json`);
   rmSync(report, { force: true });
   const r = cli(dir, "run", "counter", ...runOptions, "--", process.execPath, "replay.mjs", verdict, report);
-  const seen = existsSync(report)
-    ? (JSON.parse(readFileSync(report, "utf8")) as { dir: string; files: string[]; seed: string })
-    : undefined;
-  return { ...r, seen };
+  const calls = existsSync(report)
+    ? readFileSync(report, "utf8").trimEnd().split("\n").map((line) =>
+      JSON.parse(line) as { dir: string; files: string[]; seed: string })
+    : [];
+  const [batch, ...isolated] = calls;
+  return { ...r, seen: batch, isolated };
 }
+
+const orderedFresh = (files: string[]) => files.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }));
+const traceCounts = (dir: string, file: string): string[] =>
+  JSON.parse(readFileSync(join(dir, file), "utf8")).states.map((s: { n: { "#bigint": string } }) => s.n["#bigint"]);
 
 const regressions = (dir: string) =>
   existsSync(join(dir, "regressions")) ? readdirSync(join(dir, "regressions")).sort() : [];
@@ -117,20 +169,32 @@ test("a fresh trace the test reports as failed is saved and replayed by later ru
   assert.ok(!existsSync(second.seen!.dir), "a passing run removes its traces");
 });
 
-test("a bug a committed regression trace already catches does not save more traces", () => {
+test("a bug a committed regression trace already catches does not save more traces", (t) => {
   const dir = project();
-  replay(dir, "six");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const first = replay(dir, "six");
+  t.after(() => rmSync(first.seen!.dir, { recursive: true, force: true }));
   const before = regressions(dir);
   const again = replay(dir, "six", "--new-seed");
+  t.after(() => rmSync(again.seen!.dir, { recursive: true, force: true }));
   assert.equal(again.code, 1);
   assert.deepEqual(regressions(dir), before);
   assert.match(again.stderr, /regression trace still fails: 0x7_trace_/);
   assert.match(again.stderr, /none saved, since a committed regression trace already fails/);
+
+  const silent = replay(dir, "silent-six");
+  t.after(() => rmSync(silent.seen!.dir, { recursive: true, force: true }));
+  assert.equal(silent.code, 7, silent.stderr);
+  assert.deepEqual(silent.isolated[0]?.files, [`regression_${before[0]}`]);
+  assert.match(silent.stderr, /regression trace still fails: 0x7_trace_/);
+  assert.deepEqual(regressions(dir), before);
 });
 
-test("with --no-shrink the failed trace is saved whole", () => {
-  const dir = project();
+test("with --no-shrink a valid report saves the whole trace without fallback", (t) => {
+  const dir = project({ reproduce: 3 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = replay(dir, "six", "--no-shrink");
+  t.after(() => rmSync(r.seen!.dir, { recursive: true, force: true }));
   assert.equal(r.code, 1);
   const [saved] = regressions(dir);
   const doc = JSON.parse(readFileSync(join(dir, "regressions", saved!), "utf8"));
@@ -138,17 +202,140 @@ test("with --no-shrink the failed trace is saved whole", () => {
   const original = JSON.parse(readFileSync(join(kept, saved!.slice("0x7_".length)), "utf8"));
   assert.equal(doc.states.length, original.states.length);
   assert.doesNotMatch(r.stderr, /after the first failure/);
+  assert.doesNotMatch(r.stderr, /fallback/i);
+  assert.deepEqual(r.isolated.map(({ files }) => files), Array.from({ length: 3 }, () => [saved!.slice("0x7_".length)]));
 });
 
-test("a failing test that lists nothing saves nothing and keeps the traces for inspection", () => {
+test("a startup failure probes at most ten traces and keeps the original batch artifacts", (t) => {
   const dir = project();
-  const r = replay(dir, "silent", "--seed", "123");
-  assert.equal(r.code, 1);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "startup", "--seed", "123");
+  const batch = r.seen!;
+  t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 7, r.stderr);
   assert.deepEqual(regressions(dir), []);
-  assert.match(r.stderr, /listed no failed traces/);
-  assert.ok(existsSync(r.seen!.dir));
-  assert.equal(r.seen!.seed, "123");
+  assert.match(r.stderr, /fallback/i);
+  assert.match(r.stderr, /unresolved/i);
+  assert.match(r.stderr, /10\s*(?:of|\/)\s*20\b/i);
+  assert.match(r.stderr, /limit/i);
+  assert.equal(batch.seed, "123");
+  assert.equal(batch.files.length, 20);
+  assert.deepEqual(r.isolated.map(({ files }) => files), orderedFresh(batch.files).slice(0, 10).map((f) => [f]));
+  assert.ok(r.isolated.every(({ dir }) => dir !== batch.dir));
+  assert.ok(batch.files.every((f) => existsSync(join(batch.dir, f))));
+  assert.ok(existsSync(join(batch.dir, "coverage.json")));
 });
+
+test("an unnamed trace-specific failure saves a trace ending at the first failing state", (t) => {
+  const reproduce = 2;
+  const dir = project({ reproduce });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "silent-six");
+  t.after(() => rmSync(r.seen!.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 7, r.stderr);
+  assert.match(r.stderr, /fallback/i);
+  const batch = r.seen!;
+  const ordered = orderedFresh(batch.files);
+  const failures = ordered.map((file) => traceCounts(batch.dir, file).includes("6"));
+  const firstFailure = failures.indexOf(true);
+  const firstPass = failures.indexOf(false);
+  assert.ok(firstFailure >= 0 && firstPass >= 0, "the fixture must contain both outcomes");
+  const examined = 1 + Math.max(firstFailure, firstPass);
+  assert.deepEqual(r.isolated.slice(0, examined).map(({ files }) => files), ordered.slice(0, examined).map((f) => [f]));
+  const confirmations = r.isolated.slice(examined, examined + reproduce * 2).map(({ files }) => files);
+  assert.deepEqual(confirmations.toSorted(), [
+    ...Array.from({ length: reproduce }, () => [ordered[firstFailure]!]),
+    ...Array.from({ length: reproduce }, () => [ordered[firstPass]!]),
+  ].toSorted());
+  const saved = regressions(dir);
+  assert.equal(saved.length, 1, r.stderr);
+  assert.match(saved[0]!, /^0x7_trace_\d+\.itf\.json$/);
+  assert.equal(saved[0], `0x7_${ordered[firstFailure]}`);
+  const counts = traceCounts(join(dir, "regressions"), saved[0]!);
+  assert.equal(counts.at(-1), "6");
+  assert.equal(counts.indexOf("6"), counts.length - 1);
+});
+
+test("fallback regression: saves a later candidate when the first does not reproduce", (t) => {
+  const dir = project({ traces: 4, pool: 20, reproduce: 2 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "fallback-candidate", "--no-shrink");
+  const batch = r.seen;
+  if (batch) t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 7, r.stderr);
+  assert.ok(batch);
+  assert.equal(batch.files.length, 4);
+  const second = orderedFresh(batch.files)[1]!;
+  assert.deepEqual(regressions(dir), [`${batch.seed}_${second}`], r.stderr);
+});
+
+test("fallback regression: saves the shortest prefix with the batch exit code", (t) => {
+  const dir = project();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "fallback-prefix");
+  const batch = r.seen;
+  if (batch) t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 7, r.stderr);
+  assert.ok(batch);
+  const first = orderedFresh(batch.files)[0]!;
+  assert.ok(traceCounts(batch.dir, first).length >= 5, "the first trace must have at least five states");
+  const saved = regressions(dir);
+  assert.deepEqual(saved, [`${batch.seed}_${first}`], r.stderr);
+  const original = JSON.parse(readFileSync(join(batch.dir, first), "utf8")).states;
+  const states = JSON.parse(readFileSync(join(dir, "regressions", saved[0]!), "utf8")).states;
+  assert.deepEqual(states, original.slice(0, 2));
+});
+
+for (const verdict of ["blank", "invalid"]) {
+  test(`${verdict === "blank" ? "a" : "an"} ${verdict} failure report falls back to just the selected batch traces`, (t) => {
+    const dir = project({ traces: 4, pool: 20 });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const r = replay(dir, verdict);
+    const batch = r.seen!;
+    t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+    assert.equal(r.code, 8, r.stderr);
+    assert.deepEqual(regressions(dir), []);
+    assert.equal(batch.files.length, 4);
+    assert.deepEqual(r.isolated.map(({ files }) => files), orderedFresh(batch.files).map((f) => [f]));
+    assert.match(r.stderr, /fallback/i);
+    assert.match(r.stderr, /4\s*(?:of|\/)\s*4\b/i);
+    assert.match(r.stderr, /multiple|several|together/i);
+    assert.doesNotMatch(r.stderr, /limit/i);
+    assert.equal(readFileSync(join(batch.dir, "failed.txt"), "utf8"),
+      verdict === "blank" ? " \n\n" : "trace_99999.itf.json\nregression_nonexistent.itf.json\n");
+  });
+}
+
+test("a singleton returning a different nonzero status cannot explain the batch failure", (t) => {
+  const dir = project({ traces: 4, pool: 20 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "different");
+  t.after(() => rmSync(r.seen!.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 9, r.stderr);
+  assert.deepEqual(regressions(dir), []);
+  assert.equal(r.isolated.length, 4);
+  assert.match(r.stderr, /unresolved/i);
+});
+
+for (const { name, verdict, checksSingletons } of [
+  { name: "an unnamed signaled batch is unresolved without probing", verdict: "signal-batch", checksSingletons: false },
+  { name: "a signaled singleton cannot explain an unnamed batch exiting with code 1", verdict: "signal-singleton", checksSingletons: true },
+]) {
+  test(name, (t) => {
+    const dir = project({ traces: 4, pool: 20 });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const r = replay(dir, verdict);
+    const batch = r.seen!;
+    t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+    assert.equal(r.code, 1, r.stderr);
+    assert.match(r.stderr, /unresolved/i);
+    assert.deepEqual(regressions(dir), []);
+    assert.equal(batch.files.length, 4);
+    assert.deepEqual(r.isolated.map(({ files }) => files), checksSingletons ? orderedFresh(batch.files).map((f) => [f]) : []);
+    assert.ok(batch.files.every((f) => existsSync(join(batch.dir, f))));
+    assert.ok(existsSync(join(batch.dir, "coverage.json")));
+  });
+}
 
 test("with requireObservations, an observation no trace reaches stops the run before the test", () => {
   const dir = project({ requireObservations: true }, "n == 100");

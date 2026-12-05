@@ -1,8 +1,8 @@
 // `run`: generate fresh traces with the configured seed (or a new one), add the
-// committed regression traces, and run the replay test on all of them. When the
-// test fails and lists the fresh traces that failed in $QUINT_MBT_KIT_FAILED, one
-// of them is cut to its first failing step and saved into the regressions
-// directory, so that once committed every later run replays it whatever the seed.
+// committed regression traces, and run the replay test on all of them. On
+// failure, use the reported trace names or a bounded search for a failure in
+// isolation. One repeatably failing fresh trace can be shrunk and kept as a
+// regression, so that once committed it is replayed whatever the seed.
 // With `pool`, Quint generates that many traces and only the `traces` that cover
 // the most are replayed (see coverage.ts).
 
@@ -13,7 +13,7 @@ import { basename, join } from "node:path";
 import { type Config, type Corpus, UsageError } from "./config.ts";
 import { count, type ItfTrace, report, select, unitsOf } from "./coverage.ts";
 import { replaySteps, revalidate } from "./model.ts";
-import { capture, inherit, quintCommand } from "./toolchain.ts";
+import { capture, quintCommand, runExitCode } from "./toolchain.ts";
 
 export class CheckFailure extends Error {
   override name = "CheckFailure";
@@ -23,6 +23,7 @@ type Log = (line: string) => void;
 
 const SEED = /^(?:0x[0-9a-fA-F]+|\d+)$/;
 const TRACE_FILE = /^trace_(\d+)\.itf\.json$/;
+const compareTraceNumbers = (a: string, b: string) => Number(TRACE_FILE.exec(a)![1]) - Number(TRACE_FILE.exec(b)![1]);
 const REGRESSION_PREFIX = "regression_";
 /** `#meta` fields that change between identical runs or machines. */
 const VOLATILE_META = ["description", "timestamp", "source"];
@@ -32,10 +33,11 @@ export function newSeed(): string {
 }
 
 /**
- * Runs `quint run --mbt` into `dir`, keeping `corpus.traces` of them, and reports
- * their coverage. Fails on a Quint error or, if required, an unreached observation.
+ * Runs `quint run --mbt` into `dir`, reporting coverage and returning the
+ * names of the `corpus.traces` it keeps. Fails on a Quint error or, if
+ * required, an unreached observation.
  */
-async function generate(config: Config, corpus: Corpus, seed: string, dir: string, log: Log): Promise<void> {
+async function generate(config: Config, corpus: Corpus, seed: string, dir: string, log: Log): Promise<string[]> {
   const { code, output } = await capture(
     ...quintCommand(config.quint, [
       "run",
@@ -85,10 +87,14 @@ async function generate(config: Config, corpus: Corpus, seed: string, dir: strin
     const counts = count(units);
     log(report(counts, undefined));
     await writeFile(join(dir, COVERAGE_FILE), JSON.stringify({ replayed: Object.fromEntries(counts) }, null, 2));
-    return;
+    return files;
   }
   const picked = new Set(select(units, corpus.traces));
-  for (const [i, file] of files.entries()) if (!picked.has(i)) await rm(join(dir, file));
+  const kept: string[] = [];
+  for (const [i, file] of files.entries()) {
+    if (picked.has(i)) kept.push(file);
+    else await rm(join(dir, file));
+  }
   const poolCounts = count(units);
   const counts = count([...picked].map((i) => units[i]!));
   log(`replaying ${picked.size} of ${files.length} generated traces, chosen for coverage`);
@@ -97,6 +103,7 @@ async function generate(config: Config, corpus: Corpus, seed: string, dir: strin
     join(dir, COVERAGE_FILE),
     JSON.stringify({ replayed: Object.fromEntries(counts), pool: Object.fromEntries(poolCounts) }, null, 2),
   );
+  return kept;
 }
 
 const COVERAGE_FILE = "coverage.json";
@@ -162,31 +169,132 @@ const argsFor = (replay: Replay, dir: string) => replay.args.map((a) => a.replac
 /** How many extra replays removing steps may spend, on top of the prefix searches. */
 const REMOVAL_REPLAYS = 30;
 
+/** Maximum singleton probes when the batch reports no actionable trace names. */
+const FALLBACK_PROBES = 10;
+
 type TraceState = Record<string, unknown>;
 
 /** Replays one trace, edited or not, as the only trace in a scratch directory. */
 interface AloneReplay {
+  exitCode(states: readonly TraceState[]): Promise<number | null>;
   fails(states: readonly TraceState[]): Promise<boolean>;
   readonly replays: number;
 }
 
-function aloneReplay(replay: Replay, file: string, doc: Record<string, unknown>): AloneReplay {
+function aloneReplay(replay: Replay, file: string, doc: Record<string, unknown>, expectedExitCode?: number): AloneReplay {
   let replays = 0;
+  async function exitCode(states: readonly TraceState[]): Promise<number | null> {
+    replays++;
+    const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-alone-"));
+    try {
+      await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
+      return await runExitCode(replay.program, argsFor(replay, dir), "ignore", replayEnv(replay, dir));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
   return {
     get replays() {
       return replays;
     },
+    exitCode,
     async fails(states) {
-      replays++;
-      const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-alone-"));
-      try {
-        await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
-        return (await capture(replay.program, argsFor(replay, dir), replayEnv(replay, dir))).code !== 0;
-      } finally {
-        await rm(dir, { recursive: true, force: true });
-      }
+      const code = await exitCode(states);
+      return expectedExitCode === undefined ? code !== 0 : code === expectedExitCode;
     },
   };
+}
+
+interface TraceReplay {
+  readonly file: string;
+  readonly doc: ItfTrace & Record<string, unknown>;
+  readonly alone: AloneReplay;
+  readonly expectedExitCode: number | undefined;
+}
+
+async function traceReplay(replay: Replay, dir: string, file: string, expectedExitCode?: number): Promise<TraceReplay> {
+  const doc = JSON.parse(await readFile(join(dir, file), "utf8")) as TraceReplay["doc"];
+  return { file, doc, alone: aloneReplay(replay, file, doc, expectedExitCode), expectedExitCode };
+}
+
+/** Looks for an isolated failure that matches the batch and a stable passing control. */
+async function fallbackTrace(
+  replay: Replay,
+  dir: string,
+  regressions: readonly string[],
+  fresh: string[],
+  batchExitCode: number,
+  reproduce: number,
+  log: Log,
+): Promise<TraceReplay | undefined> {
+  const total = regressions.length + fresh.length;
+  const limit = Math.min(FALLBACK_PROBES, total);
+  let examined = 0;
+  const failing: TraceReplay[] = [];
+  const passing: TraceReplay[] = [];
+  let controlConfirmed = false;
+  let unstableControl = false;
+  let otherFailure = false;
+  let signaled = false;
+  try {
+    while (examined < limit) {
+      if (examined === regressions.length) fresh.sort(compareTraceNumbers);
+      const file = examined < regressions.length
+        ? REGRESSION_PREFIX + regressions[examined]!
+        : fresh[examined - regressions.length]!;
+      const trace = await traceReplay(replay, dir, file, batchExitCode);
+      const code = await trace.alone.exitCode(trace.doc.states);
+      examined++;
+      if (code === batchExitCode) failing.push(trace);
+      else if (code === 0) {
+        if (!controlConfirmed) passing.push(trace);
+      } else if (code === null) signaled = true;
+      else otherFailure = true;
+
+      // Spend confirmation replays only once there is a candidate for each outcome.
+      while (!controlConfirmed && failing.length > 0) {
+        const control = passing.shift();
+        if (!control) break;
+        let passed = 0;
+        for (let i = 0; i < reproduce; i++) {
+          if (await control.alone.exitCode(control.doc.states) === 0) passed++;
+        }
+        controlConfirmed = passed === reproduce;
+        if (!controlConfirmed) {
+          unstableControl = true;
+          log(`fallback: control ${control.file} did not pass consistently (${passed} of ${reproduce} confirmation replays passed)`);
+        }
+      }
+      if (!controlConfirmed) continue;
+      for (let match = failing.shift(); match; match = failing.shift()) {
+        const failed = await failures(match.alone, match.doc.states, reproduce);
+        if (failed === reproduce) return match;
+        log(
+          `fallback: ${match.file} did not reliably reproduce batch exit ${batchExitCode} ` +
+            `(${failed} of ${reproduce} confirmation replays matched); not saved`,
+        );
+      }
+    }
+  } finally {
+    const limited = examined === FALLBACK_PROBES && examined < total ? " (probe limit reached)" : "";
+    log(`fallback examined ${examined}/${total} traces${limited}`);
+  }
+
+  const firstMatch = failing[0];
+  if (controlConfirmed) {
+    log(`fallback unresolved: no isolated trace reliably reproduced batch exit ${batchExitCode}`);
+  } else if (unstableControl) {
+    log("fallback unresolved: no isolated trace passed consistently as a control");
+  } else if (firstMatch) {
+    log(`fallback unresolved: ${firstMatch.file} matched batch exit ${batchExitCode}, but no isolated trace passed as a control`);
+  } else {
+    const noMatch = `no isolated trace matched batch exit ${batchExitCode}`;
+    if (signaled) log(`fallback unresolved: ${noMatch}; at least one singleton replay terminated by signal`);
+    else if (otherFailure) log(`fallback unresolved: ${noMatch}; nonzero singleton exits differed from the batch`);
+    else if (passing.length === 0) log(`fallback unresolved: ${noMatch}; there were no batch traces to examine`);
+    else log(`fallback: ${noMatch}; all examined traces passed, so the failure may require multiple traces`);
+  }
+  return undefined;
 }
 
 /** How many of `times` replays alone fail. */
@@ -198,9 +306,10 @@ async function failures(alone: AloneReplay, states: readonly TraceState[], times
 
 /**
  * Shrinks a failed trace in two ways, keeping only what still fails:
- * - cut it after its first failing step. Every prefix of a trace is a behaviour of
- *   the model, and a replay that fails at step k fails for every prefix reaching k,
- *   so a binary search over the prefix length finds k in about log2(steps) replays.
+ * - cut it after its first failing step. For reported names every prefix reaching
+ *   that step should also fail, so binary search finds it in about log2(steps)
+ *   replays. For fallback the exact batch exit can come and go, so try prefixes
+ *   from shortest to longest.
  * - remove steps in between, ddmin style: windows of half the middle steps, then
  *   smaller. Removing a step changes every later state, so Quint replays each
  *   candidate's remaining steps first (model.ts); only candidates that are still
@@ -210,12 +319,18 @@ async function failures(alone: AloneReplay, states: readonly TraceState[], times
 async function shrink(
   config: Config,
   corpus: Corpus,
-  alone: AloneReplay,
-  file: string,
-  original: readonly TraceState[],
+  trace: TraceReplay,
   log: Log,
-): Promise<TraceState[]> {
-  const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<TraceState[]> => {
+): Promise<readonly TraceState[]> {
+  const { file, doc: { states: original }, alone, expectedExitCode } = trace;
+  const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<readonly TraceState[]> => {
+    if (expectedExitCode !== undefined) {
+      for (let length = 1; length < states.length; length++) {
+        const prefix = states.slice(0, length);
+        if (await alone.fails(prefix)) return prefix;
+      }
+      return states;
+    }
     let lo = 1;
     let hi = states.length;
     while (lo < hi) {
@@ -225,7 +340,7 @@ async function shrink(
     }
     return states.slice(0, hi);
   };
-  const removeSteps = async (start: TraceState[]): Promise<TraceState[]> => {
+  const removeSteps = async (start: readonly TraceState[]): Promise<readonly TraceState[]> => {
     let states = start;
     let budget = REMOVAL_REPLAYS;
     let size = Math.max(1, Math.floor((states.length - 2) / 2));
@@ -302,48 +417,40 @@ async function checkRegressions(config: Config, corpus: Corpus, files: readonly 
   if (files.length > 0) log(`${valid} of ${files.length} regression traces still fit the model`);
 }
 
-/**
- * Decides what of a failed trace to save. A regression trace is only worth keeping
- * if it fails every time it is replayed on its own, so the trace is first replayed
- * alone `corpus.reproduce` times (like Hypothesis's flaky check): if it never fails
- * alone, the failure needs the other traces of the run; if it fails only sometimes,
- * something in the driver or the code is nondeterministic. Neither is saved. A
- * shrunk trace is confirmed the same way, and the whole trace is kept if it fails
- * less reliably than the original.
- */
-async function trustworthy(
-  config: Config,
-  corpus: Corpus,
-  replay: Replay,
-  file: string,
-  doc: Record<string, unknown>,
-  shrinkIt: boolean,
-  log: Log,
-): Promise<Record<string, unknown> | undefined> {
-  const alone = aloneReplay(replay, file, doc);
-  const original = doc.states as TraceState[];
-  const n = corpus.reproduce;
-  const failed = await failures(alone, original, n);
+/** Confirms the original failure for a trace explicitly named by the driver. */
+async function confirmReported(trace: TraceReplay, n: number, log: Log): Promise<boolean> {
+  const { file, doc, alone } = trace;
+  const failed = await failures(alone, doc.states, n);
   if (failed === 0) {
     log(
       `${file} passed all ${n} replays on its own, so it is not saved: it fails only together with ` +
         `other traces; look for state the driver keeps from one trace to the next`,
     );
-    return undefined;
+    return false;
   }
   if (failed < n) {
     log(
       `${file} is flaky: replayed on its own it failed ${failed} of ${n} times, so it is not saved; ` +
         `look for nondeterminism (time, threads, randomness, I/O) in the driver or the code`,
     );
-    return undefined;
+    return false;
   }
-  if (!shrinkIt) return doc;
-  const shrunk = await shrink(config, corpus, alone, file, original, log);
+  return true;
+}
+
+/** Shrinks a confirmed original, keeping it whole if the shorter trace is less reliable. */
+async function shrinkConfirmed(config: Config, corpus: Corpus, trace: TraceReplay, log: Log): Promise<Record<string, unknown>> {
+  const { file, doc, alone, expectedExitCode } = trace;
+  const n = corpus.reproduce;
+  const original = doc.states;
+  const shrunk = await shrink(config, corpus, trace, log);
   if (shrunk.length === original.length) return doc;
   const again = await failures(alone, shrunk, n);
   if (again < n) {
-    log(`the shrunk ${file} failed ${again} of ${n} replays, so the whole trace is saved instead`);
+    const result = expectedExitCode === undefined
+      ? `failed ${again} of ${n} replays`
+      : `matched batch exit ${expectedExitCode} in ${again} of ${n} replays`;
+    log(`the shrunk ${file} ${result}, so the whole trace is saved instead`);
     return doc;
   }
   return { ...doc, states: shrunk };
@@ -351,7 +458,7 @@ async function trustworthy(
 
 /**
  * Provides traces, then runs `command` with `{dir}` in its arguments replaced by
- * the trace directory. Resolves to the command's exit code.
+ * the trace directory. Resolves to the command's exit code, or 1 on a signal.
  */
 export async function run(
   config: Config,
@@ -370,41 +477,64 @@ export async function run(
   await checkRegressions(config, corpus, regressions, log);
   const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
   log(`${corpus.name}: seed ${seed}`);
-  await generate(config, corpus, seed, dir, log);
+  const fresh = await generate(config, corpus, seed, dir, log);
   for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));
   log(`${corpus.traces} fresh and ${regressions.length} regression traces in ${dir}`);
 
-  const code = await inherit(program, argsFor(replay, dir), replayEnv(replay, dir));
+  const code = await runExitCode(program, argsFor(replay, dir), "inherit", replayEnv(replay, dir));
   if (code === 0) {
     await rm(dir, { recursive: true, force: true });
     return 0;
   }
 
-  const reported = await readFile(join(dir, FAILED_LIST), "utf8").catch(() => undefined);
-  if (reported === undefined) {
-    log(`the test listed no failed traces in $QUINT_MBT_KIT_FAILED, so none were saved`);
-  } else {
+  try {
+    const reported = await readFile(join(dir, FAILED_LIST), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return "";
+    });
     const names = new Set(reported.split("\n").map((l) => basename(l.trim())).filter((l) => l !== ""));
-    const fresh: string[] = [];
+    const freshFailed: string[] = [];
     let regressionFailed = false;
-    for (const name of names) {
-      if (name.startsWith(REGRESSION_PREFIX)) {
-        regressionFailed = true;
-        log(`regression trace still fails: ${name.slice(REGRESSION_PREFIX.length)}`);
-      } else if (!TRACE_FILE.test(name)) log(`ignored unknown trace in $QUINT_MBT_KIT_FAILED: ${name}`);
-      else fresh.push(name);
+    if (names.size > 0) {
+      const batchNames = new Set(fresh);
+      for (const file of regressions) batchNames.add(REGRESSION_PREFIX + file);
+      for (const name of names) {
+        const inBatch = batchNames.has(name);
+        if (inBatch && name.startsWith(REGRESSION_PREFIX)) {
+          regressionFailed = true;
+          log(`regression trace still fails: ${name.slice(REGRESSION_PREFIX.length)}`);
+        } else if (inBatch && TRACE_FILE.test(name)) freshFailed.push(name);
+        else log(`ignored unknown trace in $QUINT_MBT_KIT_FAILED: ${name}`);
+      }
     }
     // One failing run usually shows one bug in many traces; keep one, cut to where it first fails.
-    const first = fresh.sort((a, b) => Number(TRACE_FILE.exec(a)![1]) - Number(TRACE_FILE.exec(b)![1]))[0];
-    if (first && regressionFailed) {
-      log(`${fresh.length} fresh traces failed too; none saved, since a committed regression trace already fails`);
-    } else if (first) {
-      log(`${fresh.length} fresh traces failed`);
-      const doc = JSON.parse(await readFile(join(dir, first), "utf8")) as Record<string, unknown>;
-      const kept = await trustworthy(config, corpus, replay, first, doc, options.shrink, log);
-      if (kept) log(`saved ${await saveRegression(config, corpus, seed, first, kept)}`);
+    const first = freshFailed.sort(compareTraceNumbers)[0];
+    if (regressionFailed) {
+      if (first) log(`${freshFailed.length} fresh traces failed too; none saved, since a committed regression trace already fails`);
+    } else {
+      let trace: TraceReplay | undefined;
+      if (first) {
+        log(`${freshFailed.length} fresh traces failed`);
+        const reportedTrace = await traceReplay(replay, dir, first);
+        if (await confirmReported(reportedTrace, corpus.reproduce, log)) trace = reportedTrace;
+      } else if (code === null) {
+        log("fallback unresolved: the batch terminated by signal and reported no actionable trace names");
+      } else {
+        log(`the test listed no failed traces from the batch in $QUINT_MBT_KIT_FAILED; trying fallback isolation`);
+        trace = await fallbackTrace(replay, dir, regressions, fresh, code, corpus.reproduce, log);
+      }
+      if (trace) {
+        if (trace.file.startsWith(REGRESSION_PREFIX)) {
+          log(`fallback: regression trace still fails: ${trace.file.slice(REGRESSION_PREFIX.length)}`);
+        } else {
+          const kept = options.shrink ? await shrinkConfirmed(config, corpus, trace, log) : trace.doc;
+          log(`saved ${await saveRegression(config, corpus, seed, trace.file, kept)}`);
+        }
+      }
     }
+  } catch (error) {
+    log(`post-failure diagnostics failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   log(`traces kept in ${dir}; rerun with --seed ${seed}`);
-  return code;
+  return code ?? 1;
 }

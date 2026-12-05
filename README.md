@@ -7,7 +7,7 @@ In Quint's MBT, the model generates traces, and a test in your language replays 
 ## Principles
 
 - **Quint does what Quint can do.** Generating traces, counting observations, model checking and deciding whether a sequence of steps is a behaviour of the model all stay with Quint. quint-mbt-kit calls it (`npx @informalsystems/quint@<version>`) and reads what it reports; it never evaluates Quint itself.
-- **Your test replays the traces.** Driving the real code stays with your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go)) or a hand-written driver. The only thing quint-mbt-kit asks of it is to write the names of failed traces to a file, so any language works.
+- **Your test replays the traces.** Driving the real code stays with your language's adapter ([quint-connect](https://github.com/informalsystems/quint-connect), [quint-connect-go](https://github.com/senna-lang/quint-connect-go)) or a hand-written driver. The driver replays the supplied trace directory, even when it contains only one trace. It can optionally report failed filenames to skip the fallback search.
 - **Only what makes passing runs more trustworthy.** An idea from PBT is taken in when it raises confidence in MBT and nothing in Quint or the replay test already provides it.
 
 ## What it borrows from property-based testing
@@ -79,25 +79,26 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
    | variable | value |
    | --- | --- |
    | `QUINT_MBT_KIT_TRACES` | the trace directory |
-   | `QUINT_MBT_KIT_FAILED` | a file the test appends failed trace file names to, one per line |
+   | `QUINT_MBT_KIT_FAILED` | optional: append failed trace filenames to this file, one per line |
    | `QUINT_MBT_KIT_SEED` | the seed |
 
 5. If the command succeeds, deletes the directory. If it fails:
-   - reports the regression traces that still fail;
-   - unless one of them failed (the bug is already captured), takes the first fresh trace listed in `QUINT_MBT_KIT_FAILED` (one bug usually fails many), checks that it fails reliably on its own, shrinks it (below) and saves it to `regressions/<seed>_trace_<n>.itf.json`;
-   - keeps the directory and prints the seed to rerun with.
+   - if the command named any of the batch's traces in `QUINT_MBT_KIT_FAILED`, reports any failed regression traces. If it named only fresh traces, takes the first by trace number;
+   - if the command named no trace from the batch, tries up to 10 of them one at a time: committed regressions in filename order, then fresh traces in trace-number order. It looks for a trace that consistently returns the batch's exit code and another that consistently passes. If either candidate fails its confirmation, the search continues within the same 10-trace limit. Without a passing comparison, the kit cannot distinguish a trace failure from a startup or build failure and saves nothing. If all probed traces pass, the failure may require multiple traces. The kit reports whether the limit left traces untested;
+   - unless a committed regression already catches the failure, checks that the selected fresh trace fails reliably on its own, shrinks it (below) and saves it to `regressions/<seed>_trace_<n>.itf.json`;
+   - keeps the original batch directory and prints the seed to rerun with.
 
-   A regression trace is only worth keeping if it fails every time it runs, so the trace is first replayed alone `reproduce` times (like Hypothesis's flaky check):
+   Before saving, the kit replays the selected trace alone `reproduce` times (like Hypothesis's flaky check). When the kit had to find the trace itself, only the original batch exit code counts as a failure, including during shrinking:
 
    | failed alone | meaning | what happens |
    | --- | --- | --- |
    | every time | the trace itself shows the failure | shrunk and saved |
-   | never | it fails only with other traces in the same run: the driver probably keeps state from one trace to the next | reported, not saved |
+   | never | the failure did not repeat; it may need other traces from the batch | reported, not saved |
    | sometimes | flaky: something in the driver or the code is nondeterministic (time, threads, randomness, I/O) | reported, not saved |
 
    Shrinking replays the one trace alone, and keeps a change only if the test still fails:
 
-   1. **Cut after the first failure.** Every prefix of a trace is a behaviour of the model, and a replay that fails at step k fails for every prefix that reaches k, so a binary search over the prefix length finds k in about log2(steps) replays.
+   1. **Cut after the first failure.** Every prefix of a trace is a behaviour of the model. For a reported failure, the kit uses binary search, assuming every prefix that reaches the failure still fails. For a failure found by fallback, the exit code can change as the prefix grows, so the kit tries prefixes from shortest to longest until one returns the batch's exit code.
    2. **Remove steps it did not need.** Windows of the middle steps are removed, half of them first, then smaller (as in delta debugging). Removing a step changes every later state, so Quint first takes each candidate's remaining steps (the same mechanism as [rechecking](#rechecking-regression-traces)); only candidates that are still behaviours of the model, with the states Quint reached, go to the test. At most 30 replays are spent here. Then step 1 runs again.
 
    The recorded `nondet` picks are kept as they are, so a smaller value is never tried. Each shrinking decision rests on one replay, so the shrunk trace is replayed `reproduce` times again; if it does not fail every time, the whole trace is saved instead. `--no-shrink` skips shrinking.
@@ -106,7 +107,7 @@ The command's exit code is returned. Saved traces carry their origin in `#meta["
 
 ### What the test has to do
 
-Replay every `*.itf.json` in the directory, and when a trace fails, append its file name to `$QUINT_MBT_KIT_FAILED`. Go, for example:
+Replay every `*.itf.json` in the supplied directory, even when it contains only one trace. Reporting filenames is optional and avoids the extra search. Go, for example:
 
 ```go
 if err := replay(file); err != nil {
@@ -118,8 +119,6 @@ if err := replay(file); err != nil {
     t.Fatal(err)
 }
 ```
-
-A test that lists nothing still fails the run, but nothing is saved.
 
 ### After a failure
 
