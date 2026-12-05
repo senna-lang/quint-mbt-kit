@@ -230,8 +230,10 @@ async function fallbackTrace(
   const total = regressions.length + fresh.length;
   const limit = Math.min(FALLBACK_PROBES, total);
   let examined = 0;
-  let failing: TraceReplay | undefined;
-  let passing: TraceReplay | undefined;
+  const failing: TraceReplay[] = [];
+  const passing: TraceReplay[] = [];
+  let controlConfirmed = false;
+  let unstableControl = false;
   let otherFailure = false;
   let signaled = false;
   try {
@@ -243,38 +245,56 @@ async function fallbackTrace(
       const trace = await traceReplay(replay, dir, file, batchExitCode);
       const code = await trace.alone.exitCode(trace.doc.states);
       examined++;
-      if (code === batchExitCode) failing ??= trace;
-      else if (code === 0) passing ??= trace;
-      else if (code === null) signaled = true;
+      if (code === batchExitCode) failing.push(trace);
+      else if (code === 0) {
+        if (!controlConfirmed) passing.push(trace);
+      } else if (code === null) signaled = true;
       else otherFailure = true;
-      if (failing && passing) break;
+
+      // Spend confirmation replays only once there is a candidate for each outcome.
+      while (!controlConfirmed && failing.length > 0) {
+        const control = passing.shift();
+        if (!control) break;
+        let passed = 0;
+        for (let i = 0; i < reproduce; i++) {
+          if (await control.alone.exitCode(control.doc.states) === 0) passed++;
+        }
+        controlConfirmed = passed === reproduce;
+        if (!controlConfirmed) {
+          unstableControl = true;
+          log(`fallback: control ${control.file} did not pass consistently (${passed} of ${reproduce} confirmation replays passed)`);
+        }
+      }
+      if (!controlConfirmed) continue;
+      for (let match = failing.shift(); match; match = failing.shift()) {
+        const failed = await failures(match.alone, match.doc.states, reproduce);
+        if (failed === reproduce) return match;
+        log(
+          `fallback: ${match.file} did not reliably reproduce batch exit ${batchExitCode} ` +
+            `(${failed} of ${reproduce} confirmation replays matched); not saved`,
+        );
+      }
     }
   } finally {
     const limited = examined === FALLBACK_PROBES && examined < total ? " (probe limit reached)" : "";
     log(`fallback examined ${examined}/${total} traces${limited}`);
   }
 
-  if (!failing) {
+  const firstMatch = failing[0];
+  if (controlConfirmed) {
+    log(`fallback unresolved: no isolated trace reliably reproduced batch exit ${batchExitCode}`);
+  } else if (unstableControl) {
+    log("fallback unresolved: no isolated trace passed consistently as a control");
+  } else if (firstMatch) {
+    log(`fallback unresolved: ${firstMatch.file} matched batch exit ${batchExitCode}, but no isolated trace passed as a control`);
+  } else {
     const noMatch = `no isolated trace matched batch exit ${batchExitCode}`;
     if (signaled) log(`fallback unresolved: ${noMatch}; at least one singleton replay terminated by signal`);
     else if (otherFailure) log(`fallback unresolved: ${noMatch}; nonzero singleton exits differed from the batch`);
-    else if (!passing) log(`fallback unresolved: ${noMatch}; there were no batch traces to examine`);
+    else if (passing.length === 0) log(`fallback unresolved: ${noMatch}; there were no batch traces to examine`);
     else log(`fallback: ${noMatch}; all examined traces passed, so the failure may require multiple traces`);
-    return undefined;
   }
-  if (!passing) {
-    log(`fallback unresolved: ${failing.file} matched batch exit ${batchExitCode}, but no isolated trace passed as a control`);
-    return undefined;
-  }
-  let passed = 0;
-  for (let i = 0; i < reproduce; i++) {
-    if (await passing.alone.exitCode(passing.doc.states) === 0) passed++;
-  }
-  if (passed < reproduce) {
-    log(`fallback unresolved: control ${passing.file} did not pass consistently (${passed} of ${reproduce} confirmation replays passed)`);
-    return undefined;
-  }
-  return failing;
+  return undefined;
 }
 
 /** How many of `times` replays alone fail. */
@@ -286,9 +306,10 @@ async function failures(alone: AloneReplay, states: readonly TraceState[], times
 
 /**
  * Shrinks a failed trace in two ways, keeping only what still fails:
- * - cut it after its first failing step. Every prefix of a trace is a behaviour of
- *   the model, and a replay that fails at step k fails for every prefix reaching k,
- *   so a binary search over the prefix length finds k in about log2(steps) replays.
+ * - cut it after its first failing step. For reported names every prefix reaching
+ *   that step should also fail, so binary search finds it in about log2(steps)
+ *   replays. For fallback the exact batch exit can come and go, so try prefixes
+ *   from shortest to longest.
  * - remove steps in between, ddmin style: windows of half the middle steps, then
  *   smaller. Removing a step changes every later state, so Quint replays each
  *   candidate's remaining steps first (model.ts); only candidates that are still
@@ -298,12 +319,18 @@ async function failures(alone: AloneReplay, states: readonly TraceState[], times
 async function shrink(
   config: Config,
   corpus: Corpus,
-  alone: AloneReplay,
-  file: string,
-  original: readonly TraceState[],
+  trace: TraceReplay,
   log: Log,
-): Promise<TraceState[]> {
-  const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<TraceState[]> => {
+): Promise<readonly TraceState[]> {
+  const { file, doc: { states: original }, alone, expectedExitCode } = trace;
+  const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<readonly TraceState[]> => {
+    if (expectedExitCode !== undefined) {
+      for (let length = 1; length < states.length; length++) {
+        const prefix = states.slice(0, length);
+        if (await alone.fails(prefix)) return prefix;
+      }
+      return states;
+    }
     let lo = 1;
     let hi = states.length;
     while (lo < hi) {
@@ -313,7 +340,7 @@ async function shrink(
     }
     return states.slice(0, hi);
   };
-  const removeSteps = async (start: TraceState[]): Promise<TraceState[]> => {
+  const removeSteps = async (start: readonly TraceState[]): Promise<readonly TraceState[]> => {
     let states = start;
     let budget = REMOVAL_REPLAYS;
     let size = Math.max(1, Math.floor((states.length - 2) / 2));
@@ -390,46 +417,33 @@ async function checkRegressions(config: Config, corpus: Corpus, files: readonly 
   if (files.length > 0) log(`${valid} of ${files.length} regression traces still fit the model`);
 }
 
-/**
- * Confirms that the trace fails in every isolated replay before shrinking or
- * saving it. For a fallback candidate, only the original batch exit counts as
- * a failure. The shrunk trace is confirmed the same way; if it is less
- * reliable than the original, the whole trace is kept.
- */
-async function trustworthy(
-  config: Config,
-  corpus: Corpus,
-  trace: TraceReplay,
-  shrinkIt: boolean,
-  log: Log,
-): Promise<Record<string, unknown> | undefined> {
-  const { file, doc, alone, expectedExitCode } = trace;
-  const original = doc.states;
-  const n = corpus.reproduce;
-  const failed = await failures(alone, original, n);
-  if (failed < n && expectedExitCode !== undefined) {
-    log(
-      `fallback unresolved: ${file} did not reliably reproduce batch exit ${expectedExitCode} ` +
-        `(${failed} of ${n} confirmation replays matched); not saved`,
-    );
-    return undefined;
-  }
+/** Confirms the original failure for a trace explicitly named by the driver. */
+async function confirmReported(trace: TraceReplay, n: number, log: Log): Promise<boolean> {
+  const { file, doc, alone } = trace;
+  const failed = await failures(alone, doc.states, n);
   if (failed === 0) {
     log(
       `${file} passed all ${n} replays on its own, so it is not saved: it fails only together with ` +
         `other traces; look for state the driver keeps from one trace to the next`,
     );
-    return undefined;
+    return false;
   }
   if (failed < n) {
     log(
       `${file} is flaky: replayed on its own it failed ${failed} of ${n} times, so it is not saved; ` +
         `look for nondeterminism (time, threads, randomness, I/O) in the driver or the code`,
     );
-    return undefined;
+    return false;
   }
-  if (!shrinkIt) return doc;
-  const shrunk = await shrink(config, corpus, alone, file, original, log);
+  return true;
+}
+
+/** Shrinks a confirmed original, keeping it whole if the shorter trace is less reliable. */
+async function shrinkConfirmed(config: Config, corpus: Corpus, trace: TraceReplay, log: Log): Promise<Record<string, unknown>> {
+  const { file, doc, alone, expectedExitCode } = trace;
+  const n = corpus.reproduce;
+  const original = doc.states;
+  const shrunk = await shrink(config, corpus, trace, log);
   if (shrunk.length === original.length) return doc;
   const again = await failures(alone, shrunk, n);
   if (again < n) {
@@ -501,7 +515,8 @@ export async function run(
       let trace: TraceReplay | undefined;
       if (first) {
         log(`${freshFailed.length} fresh traces failed`);
-        trace = await traceReplay(replay, dir, first);
+        const reportedTrace = await traceReplay(replay, dir, first);
+        if (await confirmReported(reportedTrace, corpus.reproduce, log)) trace = reportedTrace;
       } else if (code === null) {
         log("fallback unresolved: the batch terminated by signal and reported no actionable trace names");
       } else {
@@ -509,11 +524,11 @@ export async function run(
         trace = await fallbackTrace(replay, dir, regressions, fresh, code, corpus.reproduce, log);
       }
       if (trace) {
-        const committed = trace.file.startsWith(REGRESSION_PREFIX);
-        const kept = await trustworthy(config, corpus, trace, !committed && options.shrink, log);
-        if (kept) {
-          if (committed) log(`fallback: regression trace still fails: ${trace.file.slice(REGRESSION_PREFIX.length)}`);
-          else log(`saved ${await saveRegression(config, corpus, seed, trace.file, kept)}`);
+        if (trace.file.startsWith(REGRESSION_PREFIX)) {
+          log(`fallback: regression trace still fails: ${trace.file.slice(REGRESSION_PREFIX.length)}`);
+        } else {
+          const kept = options.shrink ? await shrinkConfirmed(config, corpus, trace, log) : trace.doc;
+          log(`saved ${await saveRegression(config, corpus, seed, trace.file, kept)}`);
         }
       }
     }

@@ -35,10 +35,13 @@ const SPEC = (observation: string, add = "all { n < 6, n' = n + k, flag' = flag 
 //   blank      : write a blank report and fail only on the batch
 //   invalid    : report nonexistent trace names and fail only on the batch
 //   different  : fail the batch and its first listed trace with different nonzero codes
+//   fallback-candidate : fail the batch, the first trace once, and the second trace consistently
+//   fallback-prefix    : fail the batch and the first trace, with a different exit for longer proper prefixes
 //   signal-batch     : terminate the batch with SIGTERM; the first sorted trace exits 1 alone
 //   signal-singleton : exit 1 on the batch; terminate the first sorted trace with SIGTERM alone
 // Each invocation records the trace files and directory it was given.
 const REPLAY = `import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 const [verdict, report] = process.argv.slice(2);
 const dir = process.env.QUINT_MBT_KIT_TRACES;
 const files = fs.readdirSync(dir).filter((f) => f.endsWith(".itf.json"));
@@ -56,6 +59,22 @@ if (verdict === "different") {
   if (files.length > 1) process.exit(9);
   const batch = JSON.parse(fs.readFileSync(report, "utf8").split("\\n", 1)[0]);
   process.exit(files[0] === batch.files[0] ? 10 : 0);
+}
+if (verdict === "fallback-candidate" || verdict === "fallback-prefix") {
+  if (files.length > 1) process.exit(7);
+  const batch = JSON.parse(fs.readFileSync(report, "utf8").split("\\n", 1)[0]);
+  const [first, second] = batch.files.sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  const [file] = files;
+  if (verdict === "fallback-candidate") {
+    process.exit(file === second || (file === first && invocation === 2) ? 7 : 0);
+  }
+  if (file !== first) process.exit(0);
+  const original = JSON.parse(fs.readFileSync(batch.dir + "/" + file, "utf8")).states;
+  const states = JSON.parse(fs.readFileSync(dir + "/" + file, "utf8")).states;
+  if (states.length === 1) process.exit(0);
+  if ((states.length === 2 && isDeepStrictEqual(states, original.slice(0, 2))) ||
+      (states.length === original.length && isDeepStrictEqual(states, original))) process.exit(7);
+  process.exit(8);
 }
 if (verdict === "signal-batch" || verdict === "signal-singleton") {
   const isBatch = files.length > 1;
@@ -235,6 +254,36 @@ test("an unnamed trace-specific failure saves a trace ending at the first failin
   const counts = traceCounts(join(dir, "regressions"), saved[0]!);
   assert.equal(counts.at(-1), "6");
   assert.equal(counts.indexOf("6"), counts.length - 1);
+});
+
+test("fallback regression: saves a later candidate when the first does not reproduce", (t) => {
+  const dir = project({ traces: 4, pool: 20, reproduce: 2 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "fallback-candidate", "--no-shrink");
+  const batch = r.seen;
+  if (batch) t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 7, r.stderr);
+  assert.ok(batch);
+  assert.equal(batch.files.length, 4);
+  const second = orderedFresh(batch.files)[1]!;
+  assert.deepEqual(regressions(dir), [`${batch.seed}_${second}`], r.stderr);
+});
+
+test("fallback regression: saves the shortest prefix with the batch exit code", (t) => {
+  const dir = project();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "fallback-prefix");
+  const batch = r.seen;
+  if (batch) t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 7, r.stderr);
+  assert.ok(batch);
+  const first = orderedFresh(batch.files)[0]!;
+  assert.ok(traceCounts(batch.dir, first).length >= 5, "the first trace must have at least five states");
+  const saved = regressions(dir);
+  assert.deepEqual(saved, [`${batch.seed}_${first}`], r.stderr);
+  const original = JSON.parse(readFileSync(join(batch.dir, first), "utf8")).states;
+  const states = JSON.parse(readFileSync(join(dir, "regressions", saved[0]!), "utf8")).states;
+  assert.deepEqual(states, original.slice(0, 2));
 });
 
 for (const verdict of ["blank", "invalid"]) {

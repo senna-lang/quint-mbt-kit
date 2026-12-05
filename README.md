@@ -84,7 +84,7 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
 
 5. If the command succeeds, deletes the directory. If it fails:
    - if the command named any of the batch's traces in `QUINT_MBT_KIT_FAILED`, reports any failed regression traces. If it named only fresh traces, takes the first by trace number;
-   - if the command named no trace from the batch, tries up to 10 of them one at a time: committed regressions in filename order, then fresh traces in trace-number order. It looks for one trace that returns the batch's exit code and another that passes. It rechecks both before attributing the failure to the first trace. Without a passing comparison, the kit cannot distinguish a trace failure from a startup or build failure and saves nothing. If all probed traces pass, the failure may require multiple traces. The kit reports whether the limit left traces untested;
+   - if the command named no trace from the batch, tries up to 10 of them one at a time: committed regressions in filename order, then fresh traces in trace-number order. It looks for a trace that consistently returns the batch's exit code and another that consistently passes. If either candidate fails its confirmation, the search continues within the same 10-trace limit. Without a passing comparison, the kit cannot distinguish a trace failure from a startup or build failure and saves nothing. If all probed traces pass, the failure may require multiple traces. The kit reports whether the limit left traces untested;
    - unless a committed regression already catches the failure, checks that the selected fresh trace fails reliably on its own, shrinks it (below) and saves it to `regressions/<seed>_trace_<n>.itf.json`;
    - keeps the original batch directory and prints the seed to rerun with.
 
@@ -98,7 +98,7 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
 
    Shrinking replays the one trace alone, and keeps a change only if the test still fails:
 
-   1. **Cut after the first failure.** Every prefix of a trace is a behaviour of the model, and a replay that fails at step k fails for every prefix that reaches k, so a binary search over the prefix length finds k in about log2(steps) replays.
+   1. **Cut after the first failure.** Every prefix of a trace is a behaviour of the model. For a reported failure, the kit uses binary search, assuming every prefix that reaches the failure still fails. For a failure found by fallback, the exit code can change as the prefix grows, so the kit tries prefixes from shortest to longest until one returns the batch's exit code.
    2. **Remove steps it did not need.** Windows of the middle steps are removed, half of them first, then smaller (as in delta debugging). Removing a step changes every later state, so Quint first takes each candidate's remaining steps (the same mechanism as [rechecking](#rechecking-regression-traces)); only candidates that are still behaviours of the model, with the states Quint reached, go to the test. At most 30 replays are spent here. Then step 1 runs again.
 
    The recorded `nondet` picks are kept as they are, so a smaller value is never tried. Each shrinking decision rests on one replay, so the shrunk trace is replayed `reproduce` times again; if it does not fail every time, the whole trace is saved instead. `--no-shrink` skips shrinking.
