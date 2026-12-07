@@ -22,6 +22,7 @@ export class CheckFailure extends Error {
 type Log = (line: string) => void;
 
 const SEED = /^(?:0x[0-9a-fA-F]+|\d+)$/;
+const MAX_SAMPLES = /^--(?:max-samples|maxSamples)(?:=|$)/;
 const TRACE_FILE = /^trace_(\d+)\.itf\.json$/;
 const compareTraceNumbers = (a: string, b: string) => Number(TRACE_FILE.exec(a)![1]) - Number(TRACE_FILE.exec(b)![1]);
 const REGRESSION_PREFIX = "regression_";
@@ -33,25 +34,19 @@ export function newSeed(): string {
 }
 
 /**
- * Runs `quint run --mbt` into `dir`, reporting coverage and returning the
- * names of the `corpus.traces` it keeps. Fails on a Quint error or, if
+ * Runs `quint run --mbt` into `dir`, returning the selected files and their
+ * coverage along with generation metrics. Fails on a Quint error or, if
  * required, an unreached observation.
  */
-async function generate(config: Config, corpus: Corpus, seed: string, dir: string, log: Log): Promise<string[]> {
-  const { code, output } = await capture(
-    ...quintCommand(config.quint, [
-      "run",
-      corpus.spec,
-      ...corpus.args,
-      "--mbt",
-      "--seed",
-      seed,
-      "--n-traces",
-      String(corpus.pool ?? corpus.traces),
-      "--out-itf",
-      join(dir, "trace_{seq}.itf.json"),
-    ]),
-  );
+async function generate(config: Config, corpus: Corpus, seed: string, dir: string, measure: boolean, log: Log) {
+  const requested = String(corpus.pool ?? corpus.traces);
+  const args = ["run", corpus.spec, ...corpus.args];
+  if (!corpus.args.some((arg) => MAX_SAMPLES.test(arg))) args.push("--max-samples", requested);
+  args.push("--mbt", "--seed", seed, "--n-traces", requested, "--out-itf", join(dir, "trace_{seq}.itf.json"));
+  const quint = quintCommand(config.quint, args);
+  const started = measure ? performance.now() : 0;
+  const { code, output } = await capture(...quint);
+  const generateMs = measure ? performance.now() - started : 0;
   if (code !== 0) throw new CheckFailure(`quint run failed for ${corpus.name} with seed ${seed} (exit ${code}):\n${output}`);
   const lines = output.split("\n");
   for (const line of lines) if (/^\[(?:ok|warning)\]|was observed in/.test(line)) log(line);
@@ -83,27 +78,26 @@ async function generate(config: Config, corpus: Corpus, seed: string, dir: strin
   }
   const files = await itfFiles(dir);
   const units = await unitsIn(dir, files);
+  let fresh = files;
+  let poolCounts: Map<string, number> | undefined;
+  let counts: Map<string, number>;
   if (corpus.pool === undefined) {
-    const counts = count(units);
-    log(report(counts, undefined));
-    await writeFile(join(dir, COVERAGE_FILE), JSON.stringify({ replayed: Object.fromEntries(counts) }, null, 2));
-    return files;
+    counts = count(units);
+  } else {
+    const picked = new Set(select(units, corpus.traces));
+    fresh = [];
+    for (const [i, file] of files.entries()) {
+      if (picked.has(i)) fresh.push(file);
+      else await rm(join(dir, file));
+    }
+    poolCounts = count(units);
+    counts = count([...picked].map((i) => units[i]!));
+    log(`replaying ${picked.size} of ${files.length} generated traces, chosen for coverage`);
   }
-  const picked = new Set(select(units, corpus.traces));
-  const kept: string[] = [];
-  for (const [i, file] of files.entries()) {
-    if (picked.has(i)) kept.push(file);
-    else await rm(join(dir, file));
-  }
-  const poolCounts = count(units);
-  const counts = count([...picked].map((i) => units[i]!));
-  log(`replaying ${picked.size} of ${files.length} generated traces, chosen for coverage`);
   log(report(counts, poolCounts));
-  await writeFile(
-    join(dir, COVERAGE_FILE),
-    JSON.stringify({ replayed: Object.fromEntries(counts), pool: Object.fromEntries(poolCounts) }, null, 2),
-  );
-  return kept;
+  const coverage = { replayed: Object.fromEntries(counts), pool: poolCounts && Object.fromEntries(poolCounts) };
+  await writeFile(join(dir, COVERAGE_FILE), JSON.stringify(coverage, null, 2));
+  return { fresh, generated: files.length, coverage, generateMs };
 }
 
 const COVERAGE_FILE = "coverage.json";
@@ -464,28 +458,51 @@ export async function run(
   config: Config,
   corpus: Corpus,
   command: readonly string[],
-  options: { readonly seed: string; readonly shrink: boolean },
+  options: { readonly seed: string; readonly shrink: boolean; readonly reportFile: string | undefined },
   log: Log,
 ): Promise<number> {
   const [program, ...args] = command;
-  const { seed } = options;
+  const { seed, reportFile } = options;
+  const measure = reportFile !== undefined;
   if (program === undefined) throw new UsageError("run needs a command after --");
   if (!SEED.test(seed)) throw new UsageError(`seed must be a decimal or 0x-prefixed hex number, got ${seed}`);
   const replay: Replay = { program, args, seed };
 
   const regressions = await itfFiles(corpus.regressions);
+  const batchStarted = measure ? performance.now() : 0;
   await checkRegressions(config, corpus, regressions, log);
   const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
   log(`${corpus.name}: seed ${seed}`);
-  const fresh = await generate(config, corpus, seed, dir, log);
+  const { fresh, generated, coverage, generateMs } = await generate(config, corpus, seed, dir, measure, log);
   for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));
   log(`${corpus.traces} fresh and ${regressions.length} regression traces in ${dir}`);
 
-  const code = await runExitCode(program, argsFor(replay, dir), "inherit", replayEnv(replay, dir));
-  if (code === 0) {
-    await rm(dir, { recursive: true, force: true });
-    return 0;
+  const replayArgs = argsFor(replay, dir);
+  const env = replayEnv(replay, dir);
+  const replayStarted = measure ? performance.now() : 0;
+  const code = await runExitCode(program, replayArgs, "inherit", env);
+  try {
+    if (reportFile !== undefined) {
+      const ended = performance.now();
+      await writeFile(reportFile, JSON.stringify({
+        version: 1,
+        corpus: corpus.name,
+        quint: config.quint,
+        seed,
+        requested: { traces: corpus.traces, pool: corpus.pool ?? null },
+        counts: { generated, selected: fresh.length, regressions: regressions.length },
+        coverage,
+        timingMs: { generate: generateMs, replay: ended - replayStarted, batch: ended - batchStarted },
+        replayExitCode: code,
+      }, null, 2) + "\n");
+    }
+  } catch (error) {
+    if (code === 0) throw error;
+    log(`could not write run report ${reportFile}: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    if (code === 0) await rm(dir, { recursive: true, force: true });
   }
+  if (code === 0) return 0;
 
   try {
     const reported = await readFile(join(dir, FAILED_LIST), "utf8").catch((error: NodeJS.ErrnoException) => {

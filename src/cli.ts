@@ -7,17 +7,21 @@ import { resolve } from "node:path";
 import { CONFIG_FILE, type Config, type Corpus, loadConfig, UsageError } from "./config.ts";
 import { coverageOf, newSeed, run } from "./run.ts";
 
+const RUN_USAGE = "run <corpus> [--seed <n> | --new-seed] [--no-shrink] [--report <file>] -- <command...>";
+
 const HELP = `Usage: quint-mbt-kit [--config <file>] <command>
 
 Commands:
   coverage <dir>             report the coverage of the ITF traces in a directory
-  run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command...>
+  ${RUN_USAGE}
                              generate fresh traces, add the regression traces, then run
                              the command with {dir} replaced by the trace directory.
                              A repeatably failing fresh trace can be shrunk (unless --no-shrink)
                              and saved to the corpus's regressions directory. Reporting failed
                              names in $QUINT_MBT_KIT_FAILED is optional; without names from the
                              batch, up to 10 traces are probed in isolation.
+                             Use --report to save JSON counts, coverage, timings and the
+                             batch exit code. Relative paths resolve from the current directory.
 
 The config file defaults to ./${CONFIG_FILE}.`;
 
@@ -52,20 +56,26 @@ async function main(argv: readonly string[]): Promise<number> {
   switch (command) {
     case "run": {
       const separator = rest.indexOf("--");
-      const usage = "usage: run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command...>";
+      const usage = `usage: ${RUN_USAGE}`;
       if (separator === -1) throw new UsageError(usage);
       const [name, ...opts] = rest.slice(0, separator);
       const c = corpus(config, name);
       let seed: string | undefined;
       let shrink = true;
+      let reportFile: string | undefined;
       for (let k = 0; k < opts.length; k++) {
         const opt = opts[k]!;
         if (opt === "--no-shrink") shrink = false;
         else if (opt === "--new-seed" && seed === undefined) seed = newSeed();
         else if (opt === "--seed" && seed === undefined && opts[k + 1] !== undefined) seed = opts[++k]!;
-        else throw new UsageError(`unexpected option ${opt}; ${usage}`);
+        else if (opt === "--report") {
+          if (reportFile !== undefined) throw new UsageError("--report may only be specified once");
+          const value = opts[++k];
+          if (!value || value.startsWith("--")) throw new UsageError("--report needs a value");
+          reportFile = resolve(value);
+        } else throw new UsageError(`unexpected option ${opt}; ${usage}`);
       }
-      return run(config, c, rest.slice(separator + 1), { seed: seed ?? c.seed, shrink }, log);
+      return run(config, c, rest.slice(separator + 1), { seed: seed ?? c.seed, shrink, reportFile }, log);
     }
     default:
       throw new UsageError(`unknown command ${command}; see --help`);
