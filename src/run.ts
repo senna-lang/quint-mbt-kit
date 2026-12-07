@@ -3,15 +3,13 @@
 // failure, use the reported trace names or a bounded search for a failure in
 // isolation. One repeatably failing fresh trace can be shrunk and kept as a
 // regression, so that once committed it is replayed whatever the seed.
-// With `pool`, Quint generates that many traces and only the `traces` that cover
-// the most are replayed (see coverage.ts).
 
 import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { type Config, type Corpus, UsageError } from "./config.ts";
-import { count, type ItfTrace, report, select, unitsOf } from "./coverage.ts";
+import { type ItfTrace, report, unitsOf } from "./coverage.ts";
 import { replaySteps, revalidate } from "./model.ts";
 import { capture, quintCommand, runExitCode } from "./toolchain.ts";
 
@@ -34,12 +32,12 @@ export function newSeed(): string {
 }
 
 /**
- * Runs `quint run --mbt` into `dir`, returning the selected files and their
+ * Runs `quint run --mbt` into `dir`, returning the generated files and their
  * coverage along with generation metrics. Fails on a Quint error or, if
  * required, an unreached observation.
  */
 async function generate(config: Config, corpus: Corpus, seed: string, dir: string, measure: boolean, log: Log) {
-  const requested = String(corpus.pool ?? corpus.traces);
+  const requested = String(corpus.traces);
   const args = ["run", corpus.spec, ...corpus.args];
   if (!corpus.args.some((arg) => MAX_SAMPLES.test(arg))) args.push("--max-samples", requested);
   args.push("--mbt", "--seed", seed, "--n-traces", requested, "--out-itf", join(dir, "trace_{seq}.itf.json"));
@@ -76,37 +74,23 @@ async function generate(config: Config, corpus: Corpus, seed: string, dir: strin
       throw new CheckFailure(`${corpus.name}: with seed ${seed}, Quint observed ${short.join("; ")}`);
     }
   }
-  const files = await itfFiles(dir);
-  const units = await unitsIn(dir, files);
-  let fresh = files;
-  let poolCounts: Map<string, number> | undefined;
-  let counts: Map<string, number>;
-  if (corpus.pool === undefined) {
-    counts = count(units);
-  } else {
-    const picked = new Set(select(units, corpus.traces));
-    fresh = [];
-    for (const [i, file] of files.entries()) {
-      if (picked.has(i)) fresh.push(file);
-      else await rm(join(dir, file));
-    }
-    poolCounts = count(units);
-    counts = count([...picked].map((i) => units[i]!));
-    log(`replaying ${picked.size} of ${files.length} generated traces, chosen for coverage`);
-  }
-  log(report(counts, poolCounts));
-  const coverage = { replayed: Object.fromEntries(counts), pool: poolCounts && Object.fromEntries(poolCounts) };
+  const fresh = await itfFiles(dir);
+  const counts = await coverageCounts(dir, fresh);
+  log(report(counts));
+  const coverage = { replayed: Object.fromEntries(counts) };
   await writeFile(join(dir, COVERAGE_FILE), JSON.stringify(coverage, null, 2));
-  return { fresh, generated: files.length, coverage, generateMs };
+  return { fresh, coverage, generateMs };
 }
 
 const COVERAGE_FILE = "coverage.json";
 
-async function unitsIn(dir: string, files: readonly string[]): Promise<Set<string>[]> {
-  const units: Set<string>[] = [];
-  // Quint wrote these files, so their shape is the ITF it documents.
-  for (const file of files) units.push(unitsOf(JSON.parse(await readFile(join(dir, file), "utf8")) as ItfTrace));
-  return units;
+async function coverageCounts(dir: string, files: readonly string[]): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const trace = JSON.parse(await readFile(join(dir, file), "utf8")) as ItfTrace;
+    for (const unit of unitsOf(trace)) counts.set(unit, (counts.get(unit) ?? 0) + 1);
+  }
+  return counts;
 }
 
 /** Prints the coverage of the traces already in `dir`. */
@@ -114,7 +98,7 @@ export async function coverageOf(dir: string, log: Log): Promise<void> {
   const files = await itfFiles(dir);
   if (files.length === 0) throw new UsageError(`no *.itf.json files in ${dir}`);
   log(`${files.length} traces`);
-  log(report(count(await unitsIn(dir, files)), undefined));
+  log(report(await coverageCounts(dir, files)));
 }
 
 async function itfFiles(dir: string): Promise<string[]> {
@@ -473,9 +457,9 @@ export async function run(
   await checkRegressions(config, corpus, regressions, log);
   const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
   log(`${corpus.name}: seed ${seed}`);
-  const { fresh, generated, coverage, generateMs } = await generate(config, corpus, seed, dir, measure, log);
+  const { fresh, coverage, generateMs } = await generate(config, corpus, seed, dir, measure, log);
   for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));
-  log(`${corpus.traces} fresh and ${regressions.length} regression traces in ${dir}`);
+  log(`${fresh.length} fresh and ${regressions.length} regression traces in ${dir}`);
 
   const replayArgs = argsFor(replay, dir);
   const env = replayEnv(replay, dir);
@@ -489,8 +473,8 @@ export async function run(
         corpus: corpus.name,
         quint: config.quint,
         seed,
-        requested: { traces: corpus.traces, pool: corpus.pool ?? null },
-        counts: { generated, selected: fresh.length, regressions: regressions.length },
+        requested: { traces: corpus.traces },
+        counts: { generated: fresh.length, replayed: fresh.length + regressions.length, regressions: regressions.length },
         coverage,
         timingMs: { generate: generateMs, replay: ended - replayStarted, batch: ended - batchStarted },
         replayExitCode: code,

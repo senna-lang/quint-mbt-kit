@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { select, unitsOf } from "../src/coverage.ts";
+import { unitsOf } from "../src/coverage.ts";
 
 const variant = (tag: string) => ({ tag, value: { "#tup": [] } });
 const step = (action: string, s: Record<string, unknown>) => ({
@@ -41,16 +41,4 @@ test("units cover actions, consecutive actions, boolean and variant values, the 
     "when open: s.active=false",
     "when open: s.phase=Waiting",
   ]);
-});
-
-test("selection takes the trace with the rarest units first and is the same every time", () => {
-  const pool = [
-    new Set(["a", "b"]),
-    new Set(["a", "b"]),
-    new Set(["a", "rare"]),
-    new Set(["a", "b", "c"]),
-  ];
-  assert.deepEqual(select(pool, 2), [3, 2]);
-  assert.deepEqual(select(pool, 2), [3, 2]);
-  assert.deepEqual(select(pool, 10), [3, 2, 0, 1]);
 });

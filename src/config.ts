@@ -22,8 +22,6 @@ export interface Corpus {
   readonly seed: string;
   /** How many fresh traces the replay test gets. */
   readonly traces: number;
-  /** When set, Quint generates this many and the `traces` covering the most are replayed. */
-  readonly pool: number | undefined;
   /** Absolute path of the directory holding committed regression traces. */
   readonly regressions: string;
   /**
@@ -94,10 +92,7 @@ function parseCorpus(name: string, raw: unknown, dir: string, where: string): Co
   if (typeof traces !== "number" || !Number.isInteger(traces) || traces < 1) {
     throw new UsageError(`${where}.traces must be a positive integer`);
   }
-  const pool = c.pool;
-  if (pool !== undefined && (typeof pool !== "number" || !Number.isInteger(pool) || pool <= traces)) {
-    throw new UsageError(`${where}.pool must be an integer larger than traces`);
-  }
+  if ("pool" in c) throw new UsageError(`${where}.pool is not supported; set traces instead`);
   const reproduce = c.reproduce ?? 3;
   if (typeof reproduce !== "number" || !Number.isInteger(reproduce) || reproduce < 1) {
     throw new UsageError(`${where}.reproduce must be a positive integer`);
@@ -109,7 +104,6 @@ function parseCorpus(name: string, raw: unknown, dir: string, where: string): Co
     args,
     seed,
     traces,
-    pool,
     regressions: inside(dir, string(c.regressions, `${where}.regressions`)),
     requireObservations: observationRequirement(c.requireObservations, `${where}.requireObservations`),
     reproduce,

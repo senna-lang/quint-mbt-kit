@@ -6,7 +6,7 @@ In Quint's model-based testing (MBT), the model defines the expected behavior an
 
 ## When to use it
 
-A few fixed regression traces may be all you need. The kit is useful when the order of operations matters and there are too many combinations to write by hand. For example, a fixed suite might test a retry and a timeout separately but never a retry followed by a timeout. Running with new seeds explores different sequences, and the coverage report shows which actions, action pairs, and modeled states the selected traces exercised.
+A few fixed regression traces may be all you need. The kit is useful when the order of operations matters and there are too many combinations to write by hand. For example, a fixed suite might test a retry and a timeout separately but never a retry followed by a timeout. Running with new seeds explores different sequences, and the coverage report shows which actions, action pairs, and modeled states the fresh traces exercised.
 
 If a new trace exposes a reproducible failure, the kit can shorten it to make it easier to investigate. Commit the saved trace after fixing the bug, and future runs will replay that case even when the seed changes.
 
@@ -25,7 +25,7 @@ If a new trace exposes a reproducible failure, the kit can shorten it to make it
 | Shrinking | A long failing trace hides its cause | Remove steps while keeping a model-valid trace that still fails. The recorded input values are not changed. |
 | Flaky detection (Hypothesis) | Saving a failure that does not repeat | A failed trace is replayed alone several times before it is saved |
 | Saved examples must still be valid | A regression trace written for an older model fails for reasons unrelated to the code | Regression traces are rechecked against the current model before the test runs |
-| Coverage you can see, and minimum coverage (`event`, `cover`) | Passing without ever reaching the case you care about | Coverage read from the traces, `pool` selection, and minimum shares for Quint's `observation`s |
+| Coverage you can see, and minimum coverage (`event`, `cover`) | Passing without ever reaching the case you care about | Coverage read from the traces and minimum shares for Quint's `observation`s |
 
 ## Where the kit fits
 
@@ -73,7 +73,7 @@ Run the kit only with inputs you trust: the replay command is executed locally, 
   "corpora": {
     "auth-browser": {
       "spec": "specs/authBrowser.qnt",
-      "args": ["--invariant", "AllInvariants", "--max-samples", "200", "--max-steps", "25"],
+      "args": ["--invariant", "AllInvariants", "--max-steps", "25"],
       "seed": "0x5eed",
       "traces": 200,
       "regressions": "test/auth_browser_regressions",
@@ -87,12 +87,11 @@ Run the kit only with inputs you trust: the replay command is executed locally, 
 | --- | --- |
 | `quint` | exact Quint version |
 | `spec` | the specification |
-| `args` | extra `quint run` arguments. `--seed`, `--n-traces`, `--out-itf` and `--mbt` are set by quint-mbt-kit and rejected here |
+| `args` | Extra `quint run` arguments. `--max-samples` defaults to `traces` unless you set it here. The kit sets `--seed`, `--n-traces`, `--out-itf` and `--mbt` and rejects them here. |
 | `seed` | the seed used unless `run` is given `--seed` or `--new-seed` |
-| `traces` | how many fresh traces the replay test gets |
-| `pool` | optional, larger than `traces`. Generate this many and replay the `traces` that cover the most. Raise `--max-samples` in `args` to at least `pool` |
+| `traces` | number of fresh traces to request from Quint |
 | `regressions` | directory of committed regression traces |
-| `requireObservations` | optional. Fail before the test when Quint reports an `observation` reached by too few generated traces. `true`: every observation in at least one trace. A number such as `0.05`: every observation in at least that share of traces (like QuickCheck's `cover`). An object `{ "name": 0.05 }`: that share for the named observations, at least one trace for the rest. Quint counts the generated traces, so with `pool` the count is over the pool, not the replayed subset. A share near what the model reaches can fail with some seeds |
+| `requireObservations` | optional. Fail before replay if an `observation` is too rare among the traces Quint explored. `true`: every observation in at least one trace. A number such as `0.05`: every observation in at least that share of traces (like QuickCheck's `cover`). An object `{ "name": 0.05 }`: that share for the named observations, at least one trace for the rest. A share near what the model reaches can fail with some seeds. |
 | `reproduce` | optional, default 3. How many times a failed trace is replayed alone before it is saved (see below) |
 
 ## Run
@@ -102,7 +101,7 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
 ```
 
 1. Rechecks every committed regression trace against the current model (see below) and stops if one no longer fits.
-2. Generates `traces` fresh traces with `quint run --mbt` into a temporary directory, named `trace_<n>.itf.json`.
+2. Requests `traces` fresh traces from `quint run --mbt`. Every `trace_<n>.itf.json` Quint writes to the temporary directory is passed to the replay test.
 3. Copies every `*.itf.json` from `regressions` into it as `regression_<file>`.
 4. Runs the command with `{dir}` in its arguments replaced by that directory, and with these variables set:
 
@@ -189,9 +188,7 @@ Read from the ITF traces; the model needs no changes.
 
 Integers and strings are left out, as their domains are open. `mbt::nondetPicks` is left out because Quint records every `nondet` of `step` on every step, including the ones the taken action ignores, so a pick says nothing about the action.
 
-Each run prints the units per kind and the units reached by at most two replayed traces; with `pool`, it also prints the pool's counts, which tell whether a rare unit is rare in the model's random walk (raise `pool` or `--max-steps`) or was simply not selected. `coverage.json` in the trace directory holds every count.
-
-Selection is greedy: each pick is the trace whose units are least covered so far (a unit seen c times is worth 1/(c+1)), favoring traces that add new or rarely seen units. The replay budget can leave some pool units uncovered. It is deterministic, so `--seed` reproduces the same replayed set.
+Each run reports how many distinct units of each kind the fresh traces covered and highlights units reached by at most two fresh traces. `coverage.json` in the trace directory records how many fresh traces reached each unit. Committed regressions are replayed but do not contribute to these counts.
 
 These units are generic, so they cannot see scenarios that combine several values, or that depend on which `nondet` value an action used. Declare those as `observation`s.
 

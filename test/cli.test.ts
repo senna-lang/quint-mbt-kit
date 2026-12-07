@@ -126,7 +126,7 @@ function replay(dir: string, verdict: string, ...runOptions: string[]) {
   const r = cli(dir, "run", "counter", ...runOptions, "--", process.execPath, "replay.mjs", verdict, report);
   const calls = existsSync(report)
     ? readFileSync(report, "utf8").trimEnd().split("\n").map((line) =>
-      JSON.parse(line) as { dir: string; files: string[]; seed: string; coverage?: { replayed: Record<string, number>; pool?: Record<string, number> } })
+      JSON.parse(line) as { dir: string; files: string[]; seed: string; coverage?: { replayed: Record<string, number> } })
     : [];
   const [batch, ...isolated] = calls;
   return { ...r, seen: batch, isolated };
@@ -236,7 +236,7 @@ test("a failed batch writes a run report, probes at most ten traces, and keeps i
   assert.ok(batch.files.every((f) => existsSync(join(batch.dir, f))));
   const coverage = JSON.parse(readFileSync(join(batch.dir, "coverage.json"), "utf8"));
   const data = readRunReport(dir);
-  assert.deepEqual(data.counts, { generated: batch.files.length, selected: batch.files.length, regressions: 0 });
+  assert.deepEqual(data.counts, { generated: batch.files.length, replayed: batch.files.length, regressions: 0 });
   assert.deepEqual(data.coverage, coverage);
   assert.equal(data.replayExitCode, 7);
 });
@@ -272,7 +272,7 @@ test("an unnamed trace-specific failure saves a trace ending at the first failin
 });
 
 test("fallback regression: saves a later candidate when the first does not reproduce", (t) => {
-  const dir = project({ traces: 4, pool: 20, reproduce: 2 });
+  const dir = project({ traces: 4, reproduce: 2 });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = replay(dir, "fallback-candidate", "--no-shrink");
   const batch = r.seen;
@@ -302,8 +302,8 @@ test("fallback regression: saves the shortest prefix with the batch exit code", 
 });
 
 for (const verdict of ["blank", "invalid"]) {
-  test(`${verdict === "blank" ? "a" : "an"} ${verdict} failure report falls back to just the selected batch traces`, (t) => {
-    const dir = project({ traces: 4, pool: 20 });
+  test(`${verdict === "blank" ? "a" : "an"} ${verdict} failure report falls back to the batch traces`, (t) => {
+    const dir = project({ traces: 4 });
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const r = replay(dir, verdict);
     const batch = r.seen!;
@@ -322,7 +322,7 @@ for (const verdict of ["blank", "invalid"]) {
 }
 
 test("a singleton returning a different nonzero status cannot explain the batch failure", (t) => {
-  const dir = project({ traces: 4, pool: 20 });
+  const dir = project({ traces: 4 });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const r = replay(dir, "different");
   t.after(() => rmSync(r.seen!.dir, { recursive: true, force: true }));
@@ -337,7 +337,7 @@ for (const { name, verdict, checksSingletons } of [
   { name: "a signaled singleton cannot explain an unnamed batch exiting with code 1", verdict: "signal-singleton", checksSingletons: true },
 ]) {
   test(name, (t) => {
-    const dir = project({ traces: 4, pool: 20 });
+    const dir = project({ traces: 4 });
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const r = replay(dir, verdict, "--report", "run-report.json");
     const batch = r.seen!;
@@ -393,8 +393,8 @@ test("a failure that does not repeat when the trace is replayed alone is reporte
   assert.match(f.stderr, /rerun with --seed 0x7/);
 });
 
-test("a pool without max-samples writes a persistent run report with the overridden seed", (t) => {
-  const dir = project({ traces: 5, pool: 20, args: ["--invariant", "small", "--max-steps", "8"] });
+test("a run without max-samples reports coverage of every fresh trace with the overridden seed", (t) => {
+  const dir = project({ traces: 5, args: ["--invariant", "small", "--max-steps", "8"] });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(join(dir, "run-report.json"), "from a previous run");
   const r = replay(dir, "pass-with-coverage", "--report", "run-report.json", "--seed", "123");
@@ -403,37 +403,31 @@ test("a pool without max-samples writes a persistent run report with the overrid
   assert.equal(batch.seed, "123");
   assert.equal(batch.files.length, 5);
   assert.ok(!existsSync(batch.dir), "a passing run removes its traces but not the report");
-  assert.match(r.stderr, /reached was observed in \d+ trace\(s\) out of 20 explored/);
-  assert.match(r.stderr, /replaying 5 of 20 generated traces/);
-  assert.match(r.stderr, /coverage: action \d+\/\d+, after \d+\/\d+, state \d+\/\d+, when \d+\/\d+, change \d+\/\d+/);
-  assert.ok(batch.coverage?.pool);
+  assert.match(r.stderr, /reached was observed in \d+ trace\(s\) out of 5 explored/);
+  assert.match(r.stderr, /coverage: action \d+, after \d+, state \d+, when \d+, change \d+/);
+  assert.ok(batch.coverage?.replayed);
+  assert.ok(Object.keys(batch.coverage.replayed).some((u) => u.startsWith("action ")));
   const data = readRunReport(dir);
   assert.deepEqual(data, {
     version: 1,
     corpus: "counter",
     quint: "0.35.0",
     seed: batch.seed,
-    requested: { traces: 5, pool: 20 },
-    counts: { generated: 20, selected: batch.files.length, regressions: 0 },
-    coverage: batch.coverage,
+    requested: { traces: 5 },
+    counts: { generated: batch.files.length, replayed: batch.files.length, regressions: 0 },
+    coverage: { replayed: batch.coverage.replayed },
     timingMs: data.timingMs,
     replayExitCode: 0,
   });
 });
 
-test("an unpooled run without max-samples reports matching generation and replay counts", (t) => {
-  const dir = project({ traces: 4, args: ["--invariant", "small", "--max-steps", "8"] });
+test("a stale pool setting fails before replay", (t) => {
+  const dir = project({ traces: 4, pool: 20 });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const r = replay(dir, "pass-with-coverage", "--report", "run-report.json");
-  assert.equal(r.code, 0, r.stderr);
-  const batch = r.seen!;
-  assert.equal(batch.files.length, 4);
-  assert.match(r.stderr, /reached was observed in \d+ trace\(s\) out of 4 explored/);
-  const data = readRunReport(dir);
-  assert.deepEqual(data.requested, { traces: 4, pool: null });
-  assert.deepEqual(data.counts, { generated: batch.files.length, selected: batch.files.length, regressions: 0 });
-  assert.ok(batch.coverage?.replayed);
-  assert.deepEqual(data.coverage, { replayed: batch.coverage.replayed });
+  const r = replay(dir, "pass");
+  assert.equal(r.code, 2, r.stderr);
+  assert.match(r.stderr, /corpora\.counter\.pool is not supported/);
+  assert.equal(r.seen, undefined);
 });
 
 test("an unwritable run report makes a passing batch exit 1 but still cleans its traces", (t) => {
@@ -471,7 +465,7 @@ test("committed regression traces are rechecked against the model before the tes
   const regressionCount = batch.files.filter((file) => file.startsWith("regression_")).length;
   assert.equal(regressionCount, 1);
   assert.deepEqual(readRunReport(dir).counts, {
-    generated: 20, selected: batch.files.length - regressionCount, regressions: regressionCount,
+    generated: 20, replayed: batch.files.length, regressions: regressionCount,
   });
 
   writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 100, n' = n + k + 1, flag' = flag }"));

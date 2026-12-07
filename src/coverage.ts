@@ -8,13 +8,6 @@
 // Integers and strings are left out: their domains are open, so counting their
 // values says little. `mbt::nondetPicks` is left out too: Quint records every
 // nondet of `step` on every step, including the ones the taken action ignores.
-//
-// Selection: when Quint generates more traces than the replay test can afford, pick
-// the ones that add the most rarely covered units, so the replayed subset covers
-// what the whole pool covers, and its rare units as often as the budget allows.
-
-export type Units = ReadonlySet<string>;
-
 type Found = { path: string; value: string; inCollection: boolean };
 
 function walk(raw: unknown, path: string, inCollection: boolean, out: Found[]): void {
@@ -88,62 +81,20 @@ export function unitsOf(trace: ItfTrace): Set<string> {
   return units;
 }
 
-/** Number of traces that cover each unit. */
-export function count(traces: Iterable<Units>): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const units of traces) for (const u of units) counts.set(u, (counts.get(u) ?? 0) + 1);
-  return counts;
-}
-
-/**
- * Picks `budget` traces, each time the one whose units are least covered by the
- * picks so far (a unit seen c times is worth 1/(c+1)). Ties go to the earlier
- * trace, so the same pool always gives the same selection.
- */
-export function select(pool: readonly Units[], budget: number): number[] {
-  const counts = new Map<string, number>();
-  const remaining = new Set(pool.keys());
-  const picked: number[] = [];
-  while (picked.length < budget && remaining.size > 0) {
-    let best = -1;
-    let bestScore = -1;
-    for (const i of remaining) {
-      let score = 0;
-      for (const u of pool[i]!) score += 1 / ((counts.get(u) ?? 0) + 1);
-      if (score > bestScore) {
-        best = i;
-        bestScore = score;
-      }
-    }
-    remaining.delete(best);
-    picked.push(best);
-    for (const u of pool[best]!) counts.set(u, (counts.get(u) ?? 0) + 1);
-  }
-  return picked;
-}
-
 const KINDS = ["action", "after", "state", "when", "change"] as const;
 
-/**
- * A short report: units per kind, units the pool reached but the replayed traces
- * miss, and the rarest replayed units.
- */
-export function report(replayed: ReadonlyMap<string, number>, pool: ReadonlyMap<string, number> | undefined): string {
-  const lines: string[] = [];
-  const kindOf = (u: string) => u.slice(0, u.indexOf(" "));
-  const perKind = KINDS.map((k) => {
-    const mine = [...replayed.keys()].filter((u) => kindOf(u) === k).length;
-    return pool ? `${k} ${mine}/${[...pool.keys()].filter((u) => kindOf(u) === k).length}` : `${k} ${mine}`;
-  });
-  lines.push(`coverage: ${perKind.join(", ")}`);
-  if (pool) {
-    const missed = [...pool.keys()].filter((u) => !replayed.has(u));
-    if (missed.length > 0) lines.push(`  reached by the pool but not replayed: ${missed.slice(0, 10).join("; ")}`);
+/** Reports units per kind and the rarest replayed units. */
+export function report(replayed: ReadonlyMap<string, number>): string {
+  const byKind = new Map<string, number>();
+  for (const unit of replayed.keys()) {
+    const kind = unit.slice(0, unit.indexOf(" "));
+    byKind.set(kind, (byKind.get(kind) ?? 0) + 1);
   }
+  const lines = [`coverage: ${KINDS.map((k) => `${k} ${byKind.get(k) ?? 0}`).join(", ")}`];
   const rare = [...replayed].filter(([, n]) => n <= 2).sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1));
   if (rare.length > 0) {
     lines.push(`  in at most 2 replayed traces (${rare.length}):`);
-    for (const [u, n] of rare.slice(0, 10)) lines.push(`    ${n}${pool ? ` (pool ${pool.get(u)})` : ""}  ${u}`);
+    for (const [u, n] of rare.slice(0, 10)) lines.push(`    ${n}  ${u}`);
     if (rare.length > 10) lines.push(`    … ${rare.length - 10} more in coverage.json`);
   }
   return lines.join("\n");
