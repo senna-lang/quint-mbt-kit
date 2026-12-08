@@ -36,15 +36,34 @@ sequenceDiagram
     participant U as Developer or CI
     participant K as quint-mbt-kit
     participant Q as Quint CLI
-    participant T as Replay test (e.g. go test)
+    participant T as Replay test (e.g. Connect + go test)
     U->>K: quint-mbt-kit run lru -- go test
+    opt Saved regression traces exist
+        K->>Q: Recheck saved traces against the current model
+        Q-->>K: Recheck results
+        break A saved trace no longer fits the model
+            K-->>U: Report the stale trace and stop before replay
+        end
+    end
     K->>Q: quint run --mbt
     Q-->>K: Fresh ITF traces
-    K->>T: Run tests with fresh and saved traces
+    K->>T: Run tests with all fresh traces and saved regressions
     Note over T: The driver calls the implementation<br/>and the replay test compares the results
     T-->>K: Exit status and any reported failed filenames
-    opt A fresh failure reproduces on its own
-        K->>K: Shorten and save the regression trace
+    opt Batch fails and no saved regression already explains it
+        K->>T: Replay a fresh failure candidate alone
+        T-->>K: Whether it fails consistently
+        opt The fresh failure reproduces
+            opt Shrinking is enabled
+                K->>T: Try shorter prefixes
+                T-->>K: Replay results
+                K->>Q: Check candidates with middle steps removed
+                Q-->>K: Valid candidates with their expected states
+                K->>T: Try valid candidates and confirm the shortened trace still fails
+                T-->>K: Whether the shorter failure reproduces
+            end
+            K->>K: Save the shorter trace if it reproduces, otherwise the original
+        end
     end
     K-->>U: Test exit status
 ```
