@@ -16,10 +16,11 @@ Commands:
   ${RUN_USAGE}
                              generate fresh traces, add the regression traces, then run
                              the command with {dir} replaced by the trace directory.
-                             A repeatably failing fresh trace can be shrunk (unless --no-shrink)
-                             and saved to the corpus's regressions directory. Reporting failed
-                             names in $QUINT_MBT_KIT_FAILED is optional; without names from the
-                             batch, up to 10 traces are probed in isolation.
+                             A repeatably failing fresh trace is saved, then shrunk
+                             (unless --no-shrink) into the corpus's regressions directory.
+                             Reporting names in $QUINT_MBT_KIT_FAILED or comparison records
+                             in $QUINT_MBT_KIT_FAILURES is optional; without a supplied trace
+                             from the batch, up to 10 traces are probed in isolation.
                              Use --report to save JSON counts, coverage, timings and the
                              batch exit code. Relative paths resolve from the current directory.
 

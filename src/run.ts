@@ -1,13 +1,14 @@
 // `run`: generate fresh traces with the configured seed (or a new one), add the
 // committed regression traces, and run the replay test on all of them. On
-// failure, use the reported trace names or a bounded search for a failure in
-// isolation. One repeatably failing fresh trace can be shrunk and kept as a
-// regression, so that once committed it is replayed whatever the seed.
+// failure, use reported trace names, structured comparison records, or a bounded
+// search for a failure in isolation. One repeatably failing fresh trace is saved
+// before shrinking and kept as a regression, so that once committed it is
+// replayed whatever the seed.
 
-import { randomBytes } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { type Config, type Corpus, UsageError } from "./config.ts";
 import { type ItfTrace, report, unitsOf } from "./coverage.ts";
 import { replaySteps, revalidate } from "./model.ts";
@@ -106,6 +107,43 @@ async function itfFiles(dir: string): Promise<string[]> {
   return names.filter((n) => n.endsWith(".itf.json")).sort();
 }
 
+/** Writes `contents` via an exclusive same-directory temporary file, then renames it onto `target`. */
+async function writeAtomically(target: string, contents: string): Promise<void> {
+  const existing = await stat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return undefined;
+  });
+  const mode = existing?.isFile() ? existing.mode & 0o777 : 0o666;
+  const temporary = join(dirname(target), `.${randomUUID()}`);
+  const handle = await open(temporary, "wx", mode);
+  try {
+    try {
+      if (existing?.isFile()) await handle.chmod(mode);
+      await handle.writeFile(contents);
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, target);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
+
+function regressionContents(
+  config: Config,
+  corpus: Corpus,
+  seed: string,
+  file: string,
+  doc: Record<string, unknown>,
+): string {
+  const meta = Object.fromEntries(
+    Object.entries((doc["#meta"] ?? {}) as Record<string, unknown>).filter(([k]) => !VOLATILE_META.includes(k)),
+  );
+  meta["quint-mbt-kit"] = { quint: config.quint, spec: corpus.specPath, seed, trace: file };
+  return `${JSON.stringify({ ...doc, "#meta": meta }, null, 2)}\n`;
+}
+
 /** Saves a failed fresh trace under the regressions directory, recording where it came from. */
 async function saveRegression(
   config: Config,
@@ -114,13 +152,9 @@ async function saveRegression(
   file: string,
   doc: Record<string, unknown>,
 ): Promise<string> {
-  const meta = Object.fromEntries(
-    Object.entries((doc["#meta"] ?? {}) as Record<string, unknown>).filter(([k]) => !VOLATILE_META.includes(k)),
-  );
-  meta["quint-mbt-kit"] = { quint: config.quint, spec: corpus.specPath, seed, trace: file };
   await mkdir(corpus.regressions, { recursive: true });
   const target = join(corpus.regressions, `${seed}_${file}`);
-  await writeFile(target, `${JSON.stringify({ ...doc, "#meta": meta }, null, 2)}\n`);
+  await writeAtomically(target, regressionContents(config, corpus, seed, file, doc));
   return target;
 }
 
@@ -132,14 +166,82 @@ interface Replay {
 }
 
 const FAILED_LIST = "failed.txt";
+const FAILURES_FILE = "failures.jsonl";
 
 function replayEnv(replay: Replay, dir: string): NodeJS.ProcessEnv {
   return {
     ...process.env,
     QUINT_MBT_KIT_TRACES: dir,
     QUINT_MBT_KIT_FAILED: join(dir, FAILED_LIST),
+    QUINT_MBT_KIT_FAILURES: join(dir, FAILURES_FILE),
     QUINT_MBT_KIT_SEED: replay.seed,
   };
+}
+
+interface Comparison {
+  readonly check: string;
+  readonly step: number | undefined;
+}
+
+interface ParsedFailures {
+  /** First valid comparison for each exact basename, in file order, before the first malformed line. */
+  readonly records: ReadonlyMap<string, Comparison>;
+  /** 1-based line that ended the channel; that line and everything after it are not evidence. */
+  readonly malformedLine: number | undefined;
+}
+
+function parseFailureRecord(line: string): { trace: string; check: string; step: number | undefined } | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const trace = record.trace;
+  const check = record.check;
+  if (typeof trace !== "string" || trace === "" || trace === "." || trace === ".." || basename(trace) !== trace) {
+    return undefined;
+  }
+  if (typeof check !== "string" || check.trim() === "") return undefined;
+  if (!("step" in record) || record.step === undefined) return { trace, check, step: undefined };
+  if (typeof record.step !== "number" || !Number.isInteger(record.step) || record.step < 0) return undefined;
+  return { trace, check, step: record.step };
+}
+
+function parseFailures(text: string): ParsedFailures {
+  const records = new Map<string, Comparison>();
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.trim() === "") continue;
+    const parsed = parseFailureRecord(line);
+    if (!parsed) return { records, malformedLine: i + 1 };
+    if (!records.has(parsed.trace)) records.set(parsed.trace, { check: parsed.check, step: parsed.step });
+  }
+  return { records, malformedLine: undefined };
+}
+
+async function readFailures(dir: string): Promise<ParsedFailures> {
+  const text = await readFile(join(dir, FAILURES_FILE), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  });
+  return parseFailures(text);
+}
+
+type ObservedFailure =
+  | { readonly kind: "check"; readonly check: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "malformed" };
+
+async function observedFailure(dir: string, file: string): Promise<ObservedFailure> {
+  const parsed = await readFailures(dir);
+  const comparison = parsed.records.get(file);
+  if (comparison) return { kind: "check", check: comparison.check };
+  if (parsed.malformedLine !== undefined) return { kind: "malformed" };
+  return { kind: "missing" };
 }
 
 const argsFor = (replay: Replay, dir: string) => replay.args.map((a) => a.replaceAll("{dir}", dir));
@@ -156,17 +258,55 @@ type TraceState = Record<string, unknown>;
 interface AloneReplay {
   exitCode(states: readonly TraceState[]): Promise<number | null>;
   fails(states: readonly TraceState[]): Promise<boolean>;
+  /** Comparison misses recorded by `fails` since the last call. */
+  takeMisses(): readonly ReplayMiss[];
   readonly replays: number;
 }
 
-function aloneReplay(replay: Replay, file: string, doc: Record<string, unknown>, expectedExitCode?: number): AloneReplay {
+type ReplayMiss =
+  | { readonly kind: "signal" }
+  | { readonly kind: "zero" }
+  | { readonly kind: "missing" }
+  | { readonly kind: "malformed" }
+  | { readonly kind: "check"; readonly check: string };
+
+function missDetail(miss: ReplayMiss): string {
+  switch (miss.kind) {
+    case "signal":
+      return "signal";
+    case "zero":
+      return "exit 0";
+    case "missing":
+      return "no comparison record";
+    case "malformed":
+      return "malformed comparison record";
+    case "check":
+      return `check ${miss.check}`;
+  }
+}
+
+interface ReplayExpectation {
+  readonly exitCode?: number;
+  readonly check?: string;
+}
+
+function aloneReplay(
+  replay: Replay,
+  file: string,
+  doc: Record<string, unknown>,
+  expected: ReplayExpectation = {},
+): AloneReplay {
   let replays = 0;
-  async function exitCode(states: readonly TraceState[]): Promise<number | null> {
+  const misses: ReplayMiss[] = [];
+  const expectedCheck = expected.check;
+  async function runOnce(states: readonly TraceState[]): Promise<{ code: number | null; failure: ObservedFailure | undefined }> {
     replays++;
     const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-alone-"));
     try {
       await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
-      return await runExitCode(replay.program, argsFor(replay, dir), "ignore", replayEnv(replay, dir));
+      const code = await runExitCode(replay.program, argsFor(replay, dir), "ignore", replayEnv(replay, dir));
+      const failure = expectedCheck === undefined ? undefined : await observedFailure(dir, file);
+      return { code, failure };
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -175,10 +315,32 @@ function aloneReplay(replay: Replay, file: string, doc: Record<string, unknown>,
     get replays() {
       return replays;
     },
-    exitCode,
+    async exitCode(states) {
+      return (await runOnce(states)).code;
+    },
+    takeMisses() {
+      return misses.splice(0);
+    },
     async fails(states) {
-      const code = await exitCode(states);
-      return expectedExitCode === undefined ? code !== 0 : code === expectedExitCode;
+      const { code, failure } = await runOnce(states);
+      if (expectedCheck !== undefined) {
+        if (code === null) {
+          misses.push({ kind: "signal" });
+          return false;
+        }
+        if (code === 0) {
+          misses.push({ kind: "zero" });
+          return false;
+        }
+        if (failure !== undefined && failure.kind === "check" && failure.check === expectedCheck) return true;
+        if (failure !== undefined && failure.kind === "check") misses.push({ kind: "check", check: failure.check });
+        else if (failure?.kind === "malformed") misses.push({ kind: "malformed" });
+        else misses.push({ kind: "missing" });
+        return false;
+      }
+      // A signal has no exit code. Filename-only reports still treat that as a failure;
+      // fallback requires the exact batch code, which a signal never equals.
+      return expected.exitCode === undefined ? code !== 0 : code === expected.exitCode;
     },
   };
 }
@@ -188,11 +350,23 @@ interface TraceReplay {
   readonly doc: ItfTrace & Record<string, unknown>;
   readonly alone: AloneReplay;
   readonly expectedExitCode: number | undefined;
+  readonly expectedCheck: string | undefined;
 }
 
-async function traceReplay(replay: Replay, dir: string, file: string, expectedExitCode?: number): Promise<TraceReplay> {
+async function traceReplay(
+  replay: Replay,
+  dir: string,
+  file: string,
+  expected?: ReplayExpectation,
+): Promise<TraceReplay> {
   const doc = JSON.parse(await readFile(join(dir, file), "utf8")) as TraceReplay["doc"];
-  return { file, doc, alone: aloneReplay(replay, file, doc, expectedExitCode), expectedExitCode };
+  return {
+    file,
+    doc,
+    alone: aloneReplay(replay, file, doc, expected ?? {}),
+    expectedExitCode: expected?.exitCode,
+    expectedCheck: expected?.check,
+  };
 }
 
 /** Looks for an isolated failure that matches the batch and a stable passing control. */
@@ -220,7 +394,7 @@ async function fallbackTrace(
       const file = examined < regressions.length
         ? REGRESSION_PREFIX + regressions[examined]!
         : fresh[examined - regressions.length]!;
-      const trace = await traceReplay(replay, dir, file, batchExitCode);
+      const trace = await traceReplay(replay, dir, file, { exitCode: batchExitCode });
       const code = await trace.alone.exitCode(trace.doc.states);
       examined++;
       if (code === batchExitCode) failing.push(trace);
@@ -284,10 +458,10 @@ async function failures(alone: AloneReplay, states: readonly TraceState[], times
 
 /**
  * Shrinks a failed trace in two ways, keeping only what still fails:
- * - cut it after its first failing step. For reported names every prefix reaching
- *   that step should also fail, so binary search finds it in about log2(steps)
- *   replays. For fallback the exact batch exit can come and go, so try prefixes
- *   from shortest to longest.
+ * - cut it after its first failing step. For a filename-only report every prefix
+ *   reaching that step should also fail, so binary search finds it in about
+ *   log2(steps) replays. For a structured comparison or fallback the same
+ *   failure can come and go, so try prefixes from shortest to longest.
  * - remove steps in between, ddmin style: windows of half the middle steps, then
  *   smaller. Removing a step changes every later state, so Quint replays each
  *   candidate's remaining steps first (model.ts); only candidates that are still
@@ -300,9 +474,9 @@ async function shrink(
   trace: TraceReplay,
   log: Log,
 ): Promise<readonly TraceState[]> {
-  const { file, doc: { states: original }, alone, expectedExitCode } = trace;
+  const { file, doc: { states: original }, alone, expectedExitCode, expectedCheck } = trace;
   const cutAfterFirstFailure = async (states: readonly TraceState[]): Promise<readonly TraceState[]> => {
-    if (expectedExitCode !== undefined) {
+    if (expectedExitCode !== undefined || expectedCheck !== undefined) {
       for (let length = 1; length < states.length; length++) {
         const prefix = states.slice(0, length);
         if (await alone.fails(prefix)) return prefix;
@@ -397,41 +571,136 @@ async function checkRegressions(config: Config, corpus: Corpus, files: readonly 
 
 /** Confirms the original failure for a trace explicitly named by the driver. */
 async function confirmReported(trace: TraceReplay, n: number, log: Log): Promise<boolean> {
-  const { file, doc, alone } = trace;
+  const { file, doc, alone, expectedCheck } = trace;
+  alone.takeMisses();
   const failed = await failures(alone, doc.states, n);
+  const misses = alone.takeMisses();
+  if (failed === n) return true;
+  if (expectedCheck === undefined || (failed === 0 && misses.every((miss) => miss.kind === "zero"))) {
+    if (failed === 0) {
+      log(
+        `${file} passed all ${n} replays on its own, so it is not saved: it fails only together with ` +
+          `other traces; look for state the driver keeps from one trace to the next`,
+      );
+    } else {
+      log(
+        `${file} is flaky: replayed on its own it failed ${failed} of ${n} times, so it is not saved; ` +
+          `look for nondeterminism (time, threads, randomness, I/O) in the driver or the code`,
+      );
+    }
+    return false;
+  }
   if (failed === 0) {
     log(
-      `${file} passed all ${n} replays on its own, so it is not saved: it fails only together with ` +
-        `other traces; look for state the driver keeps from one trace to the next`,
+      `${file} did not reproduce check ${expectedCheck} (0 of ${n}: ${misses.map(missDetail).join(", ")}), so it is not saved`,
     );
     return false;
   }
-  if (failed < n) {
-    log(
-      `${file} is flaky: replayed on its own it failed ${failed} of ${n} times, so it is not saved; ` +
-        `look for nondeterminism (time, threads, randomness, I/O) in the driver or the code`,
-    );
-    return false;
-  }
-  return true;
+  log(
+    `${file} is flaky: replayed on its own it reproduced check ${expectedCheck} ${failed} of ${n} times` +
+      ` (${misses.map(missDetail).join(", ")}), so it is not saved; ` +
+      `look for nondeterminism (time, threads, randomness, I/O) in the driver or the code`,
+  );
+  return false;
 }
 
-/** Shrinks a confirmed original, keeping it whole if the shorter trace is less reliable. */
-async function shrinkConfirmed(config: Config, corpus: Corpus, trace: TraceReplay, log: Log): Promise<Record<string, unknown>> {
-  const { file, doc, alone, expectedExitCode } = trace;
+/**
+ * Shrinks a confirmed original. Returns a shorter document only when that
+ * candidate passes every final reproduction check; otherwise the already saved
+ * original stays in place.
+ */
+async function shrinkConfirmed(
+  config: Config,
+  corpus: Corpus,
+  trace: TraceReplay,
+  log: Log,
+): Promise<Record<string, unknown> | undefined> {
+  const { file, doc, alone, expectedExitCode, expectedCheck } = trace;
   const n = corpus.reproduce;
   const original = doc.states;
   const shrunk = await shrink(config, corpus, trace, log);
-  if (shrunk.length === original.length) return doc;
+  if (shrunk.length === original.length) return undefined;
+  alone.takeMisses();
   const again = await failures(alone, shrunk, n);
   if (again < n) {
-    const result = expectedExitCode === undefined
-      ? `failed ${again} of ${n} replays`
-      : `matched batch exit ${expectedExitCode} in ${again} of ${n} replays`;
-    log(`the shrunk ${file} ${result}, so the whole trace is saved instead`);
-    return doc;
+    if (expectedCheck !== undefined) {
+      const misses = alone.takeMisses();
+      const detail = misses.length > 0 ? ` (${misses.map(missDetail).join(", ")})` : "";
+      log(
+        `the shrunk ${file} reproduced check ${expectedCheck} in ${again} of ${n} replays${detail}, ` +
+          `so the saved original remains`,
+      );
+    } else {
+      const result = expectedExitCode === undefined
+        ? `failed ${again} of ${n} replays`
+        : `matched batch exit ${expectedExitCode} in ${again} of ${n} replays`;
+      log(`the shrunk ${file} ${result}, so the whole trace is saved instead`);
+    }
+    return undefined;
   }
   return { ...doc, states: shrunk };
+}
+
+interface NamedFailures {
+  readonly fresh: readonly string[];
+  readonly regressionFailed: boolean;
+  readonly checks: ReadonlyMap<string, Comparison>;
+  /** The structured batch stopped at a malformed line, so neither report is actionable. */
+  readonly unresolved: boolean;
+}
+
+/** Names from either report. A comparison ID is kept only for a trace the batch actually supplied. */
+async function reportedFailures(
+  dir: string,
+  fresh: readonly string[],
+  regressions: readonly string[],
+  log: Log,
+): Promise<NamedFailures> {
+  const reported = await readFile(join(dir, FAILED_LIST), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  });
+  const names = new Set(reported.split("\n").map((l) => basename(l.trim())).filter((l) => l !== ""));
+  const failures = await readFailures(dir);
+  if (failures.malformedLine !== undefined) {
+    log(
+      `fallback unresolved: malformed $QUINT_MBT_KIT_FAILURES from line ${failures.malformedLine}; ` +
+        `isolation, shrinking, and saving were skipped`,
+    );
+    return { fresh: [], regressionFailed: false, checks: new Map(), unresolved: true };
+  }
+  if (names.size === 0 && failures.records.size === 0) {
+    return { fresh: [], regressionFailed: false, checks: new Map(), unresolved: false };
+  }
+
+  const batchNames = new Set(fresh);
+  for (const file of regressions) batchNames.add(REGRESSION_PREFIX + file);
+  const freshFailed = new Set<string>();
+  const seenRegressions = new Set<string>();
+  let regressionFailed = false;
+  const checks = new Map<string, Comparison>();
+  const accept = (name: string, channel: "FAILED" | "FAILURES"): boolean => {
+    const supplied = batchNames.has(name) && (name.startsWith(REGRESSION_PREFIX) || TRACE_FILE.test(name));
+    if (!supplied) {
+      log(`ignored unknown trace in $QUINT_MBT_KIT_${channel}: ${name}`);
+      return false;
+    }
+    if (name.startsWith(REGRESSION_PREFIX)) {
+      regressionFailed = true;
+      if (!seenRegressions.has(name)) {
+        seenRegressions.add(name);
+        log(`regression trace still fails: ${name.slice(REGRESSION_PREFIX.length)}`);
+      }
+    } else freshFailed.add(name);
+    return true;
+  };
+
+  for (const name of names) accept(name, "FAILED");
+  for (const [name, comparison] of failures.records) {
+    if (!accept(name, "FAILURES")) continue;
+    checks.set(name, comparison);
+  }
+  return { fresh: [...freshFailed].sort(compareTraceNumbers), regressionFailed, checks, unresolved: false };
 }
 
 /**
@@ -489,47 +758,57 @@ export async function run(
   if (code === 0) return 0;
 
   try {
-    const reported = await readFile(join(dir, FAILED_LIST), "utf8").catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== "ENOENT") throw error;
-      return "";
-    });
-    const names = new Set(reported.split("\n").map((l) => basename(l.trim())).filter((l) => l !== ""));
-    const freshFailed: string[] = [];
-    let regressionFailed = false;
-    if (names.size > 0) {
-      const batchNames = new Set(fresh);
-      for (const file of regressions) batchNames.add(REGRESSION_PREFIX + file);
-      for (const name of names) {
-        const inBatch = batchNames.has(name);
-        if (inBatch && name.startsWith(REGRESSION_PREFIX)) {
-          regressionFailed = true;
-          log(`regression trace still fails: ${name.slice(REGRESSION_PREFIX.length)}`);
-        } else if (inBatch && TRACE_FILE.test(name)) freshFailed.push(name);
-        else log(`ignored unknown trace in $QUINT_MBT_KIT_FAILED: ${name}`);
-      }
-    }
-    // One failing run usually shows one bug in many traces; keep one, cut to where it first fails.
-    const first = freshFailed.sort(compareTraceNumbers)[0];
-    if (regressionFailed) {
-      if (first) log(`${freshFailed.length} fresh traces failed too; none saved, since a committed regression trace already fails`);
-    } else {
-      let trace: TraceReplay | undefined;
-      if (first) {
-        log(`${freshFailed.length} fresh traces failed`);
-        const reportedTrace = await traceReplay(replay, dir, first);
-        if (await confirmReported(reportedTrace, corpus.reproduce, log)) trace = reportedTrace;
-      } else if (code === null) {
-        log("fallback unresolved: the batch terminated by signal and reported no actionable trace names");
+    const report = await reportedFailures(dir, fresh, regressions, log);
+    if (!report.unresolved) {
+      // One failing run usually shows one bug in many traces; keep the earliest fresh one.
+      const first = report.fresh[0];
+      if (report.regressionFailed) {
+        if (first) {
+          log(
+            `${report.fresh.length} fresh traces failed too; none saved, since a committed regression trace already fails`,
+          );
+        }
       } else {
-        log(`the test listed no failed traces from the batch in $QUINT_MBT_KIT_FAILED; trying fallback isolation`);
-        trace = await fallbackTrace(replay, dir, regressions, fresh, code, corpus.reproduce, log);
-      }
-      if (trace) {
-        if (trace.file.startsWith(REGRESSION_PREFIX)) {
-          log(`fallback: regression trace still fails: ${trace.file.slice(REGRESSION_PREFIX.length)}`);
+        let trace: TraceReplay | undefined;
+        if (first) {
+          const comparison = report.checks.get(first);
+          const where = comparison?.step === undefined ? "" : ` at step ${comparison.step}`;
+          const selected = comparison === undefined ? "" : `; ${first} failed check ${comparison.check}${where}`;
+          log(`${report.fresh.length} fresh traces failed${selected}`);
+          const reportedTrace = await traceReplay(
+            replay,
+            dir,
+            first,
+            comparison === undefined ? undefined : { check: comparison.check },
+          );
+          if (await confirmReported(reportedTrace, corpus.reproduce, log)) trace = reportedTrace;
+        } else if (code === null) {
+          log("fallback unresolved: the batch terminated by signal and reported no actionable trace names");
         } else {
-          const kept = options.shrink ? await shrinkConfirmed(config, corpus, trace, log) : trace.doc;
-          log(`saved ${await saveRegression(config, corpus, seed, trace.file, kept)}`);
+          log(`the test listed no failed traces from the batch in $QUINT_MBT_KIT_FAILED; trying fallback isolation`);
+          trace = await fallbackTrace(replay, dir, regressions, fresh, code, corpus.reproduce, log);
+        }
+        if (trace) {
+          if (trace.file.startsWith(REGRESSION_PREFIX)) {
+            log(`fallback: regression trace still fails: ${trace.file.slice(REGRESSION_PREFIX.length)}`);
+          } else {
+            const target = await saveRegression(config, corpus, seed, trace.file, trace.doc);
+            log(`saved ${target}`);
+            if (options.shrink) {
+              try {
+                const shorter = await shrinkConfirmed(config, corpus, trace, log);
+                if (shorter) {
+                  await saveRegression(config, corpus, seed, trace.file, shorter);
+                  log(`replaced ${target} with the shorter trace`);
+                }
+              } catch (error) {
+                log(
+                  `shrinking ${trace.file} failed: ${error instanceof Error ? error.message : String(error)}; ` +
+                    `the saved original remains`,
+                );
+              }
+            }
+          }
         }
       }
     }
