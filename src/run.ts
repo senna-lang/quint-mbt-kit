@@ -167,15 +167,88 @@ interface Replay {
 
 const FAILED_LIST = "failed.txt";
 const FAILURES_FILE = "failures.jsonl";
+const COMPLETED_FILE = "completed.txt";
+/** Set only for a batch that opted into receipt checking. Never inherited. */
+const COMPLETED_ENV = "QUINT_MBT_KIT_COMPLETED";
 
-function replayEnv(replay: Replay, dir: string): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    QUINT_MBT_KIT_TRACES: dir,
-    QUINT_MBT_KIT_FAILED: join(dir, FAILED_LIST),
-    QUINT_MBT_KIT_FAILURES: join(dir, FAILURES_FILE),
-    QUINT_MBT_KIT_SEED: replay.seed,
-  };
+type CompletionReport =
+  | { readonly status: "unverified" }
+  | { readonly status: "verified" }
+  | { readonly status: "not-checked" }
+  | {
+      readonly status: "incomplete";
+      readonly missing: readonly string[];
+      readonly duplicates: readonly string[];
+      readonly unexpected: readonly string[];
+      readonly error?: string;
+    };
+
+type ReceiptVerdict = Extract<CompletionReport, { readonly status: "verified" | "incomplete" }>;
+
+/**
+ * Receipt lines are exact basenames separated by LF or CRLF.
+ * Empty lines are ignored. Names are not trimmed. Each supplied name must occur once, in any order.
+ * A repeated unexpected name is both a duplicate and unexpected.
+ */
+function classifyReceipt(text: string, supplied: readonly string[]): ReceiptVerdict {
+  const expected = new Set(supplied);
+  const counts = new Map<string, number>();
+  for (const line of text.split(/\r?\n/)) {
+    if (line === "") continue;
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+  }
+  const missing = supplied.filter((name) => !counts.has(name));
+  const duplicates: string[] = [];
+  const unexpected: string[] = [];
+  for (const [name, count] of counts) {
+    if (count > 1) duplicates.push(name);
+    if (!expected.has(name)) unexpected.push(name);
+  }
+  if (missing.length === 0 && duplicates.length === 0 && unexpected.length === 0) {
+    return { status: "verified" };
+  }
+  return { status: "incomplete", missing, duplicates, unexpected };
+}
+
+/** Absent or empty is incomplete when any trace was supplied. Any other read error is incomplete too. */
+async function completionReceipt(file: string, supplied: readonly string[]): Promise<ReceiptVerdict> {
+  try {
+    return classifyReceipt(await readFile(file, "utf8"), supplied);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return supplied.length === 0
+        ? { status: "verified" }
+        : { status: "incomplete", missing: supplied, duplicates: [], unexpected: [] };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return { status: "incomplete", missing: supplied, duplicates: [], unexpected: [], error: message };
+  }
+}
+
+function logIncompleteReceipt(log: Log, receipt: Extract<CompletionReport, { status: "incomplete" }>): void {
+  const parts: string[] = [];
+  if (receipt.missing.length > 0) parts.push(`missing ${receipt.missing.join(", ")}`);
+  if (receipt.duplicates.length > 0) parts.push(`duplicates ${receipt.duplicates.join(", ")}`);
+  if (receipt.unexpected.length > 0) parts.push(`unexpected ${receipt.unexpected.join(", ")}`);
+  if (receipt.error !== undefined) parts.push(receipt.error);
+  log(`incomplete completion receipt: ${parts.join("; ")}`);
+}
+
+function replayEnv(replay: Replay, dir: string, completed?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (process.platform === "win32") {
+    for (const key in env) {
+      if (key.toUpperCase() === COMPLETED_ENV) delete env[key];
+    }
+  } else {
+    delete env[COMPLETED_ENV];
+  }
+  env.QUINT_MBT_KIT_TRACES = dir;
+  env.QUINT_MBT_KIT_FAILED = join(dir, FAILED_LIST);
+  env.QUINT_MBT_KIT_FAILURES = join(dir, FAILURES_FILE);
+  env.QUINT_MBT_KIT_SEED = replay.seed;
+  if (completed !== undefined) env[COMPLETED_ENV] = completed;
+  return env;
 }
 
 interface Comparison {
@@ -706,16 +779,23 @@ async function reportedFailures(
 /**
  * Provides traces, then runs `command` with `{dir}` in its arguments replaced by
  * the trace directory. Resolves to the command's exit code, or 1 on a signal.
+ * With `requireCompletion`, a zero exit whose receipt does not list each supplied
+ * basename once resolves to 1 and keeps the trace directory.
  */
 export async function run(
   config: Config,
   corpus: Corpus,
   command: readonly string[],
-  options: { readonly seed: string; readonly shrink: boolean; readonly reportFile: string | undefined },
+  options: {
+    readonly seed: string;
+    readonly shrink: boolean;
+    readonly reportFile: string | undefined;
+    readonly requireCompletion: boolean;
+  },
   log: Log,
 ): Promise<number> {
   const [program, ...args] = command;
-  const { seed, reportFile } = options;
+  const { seed, reportFile, requireCompletion } = options;
   const measure = reportFile !== undefined;
   if (program === undefined) throw new UsageError("run needs a command after --");
   if (!SEED.test(seed)) throw new UsageError(`seed must be a decimal or 0x-prefixed hex number, got ${seed}`);
@@ -731,31 +811,59 @@ export async function run(
   log(`${fresh.length} fresh and ${regressions.length} regression traces in ${dir}`);
 
   const replayArgs = argsFor(replay, dir);
-  const env = replayEnv(replay, dir);
+  // The receipt path is inside the fresh temp dir, so the name is new and not created here.
+  const env = replayEnv(replay, dir, requireCompletion ? join(dir, COMPLETED_FILE) : undefined);
   const replayStarted = measure ? performance.now() : 0;
   const code = await runExitCode(program, replayArgs, "inherit", env);
+  const replayEnded = measure ? performance.now() : 0;
+
+  // Supplied names and the receipt are touched only after an opted-in zero exit.
+  let completion: CompletionReport;
+  let exitCode: number;
+  if (code !== 0) {
+    completion = { status: "not-checked" };
+    exitCode = code ?? 1;
+  } else if (!requireCompletion) {
+    completion = { status: "unverified" };
+    exitCode = 0;
+  } else {
+    const supplied = [...fresh, ...regressions.map((file) => REGRESSION_PREFIX + file)];
+    const receipt = await completionReceipt(join(dir, COMPLETED_FILE), supplied);
+    completion = receipt;
+    if (receipt.status === "verified") exitCode = 0;
+    else {
+      logIncompleteReceipt(log, receipt);
+      exitCode = 1;
+    }
+  }
+
   try {
     if (reportFile !== undefined) {
-      const ended = performance.now();
       await writeFile(reportFile, JSON.stringify({
-        version: 1,
+        version: 2,
         corpus: corpus.name,
         quint: config.quint,
         seed,
         requested: { traces: corpus.traces },
-        counts: { generated: fresh.length, replayed: fresh.length + regressions.length, regressions: regressions.length },
+        counts: { generated: fresh.length, supplied: fresh.length + regressions.length, regressions: regressions.length },
         coverage,
-        timingMs: { generate: generateMs, replay: ended - replayStarted, batch: ended - batchStarted },
+        timingMs: { generate: generateMs, replay: replayEnded - replayStarted, batch: replayEnded - batchStarted },
         replayExitCode: code,
+        completion,
       }, null, 2) + "\n");
     }
   } catch (error) {
-    if (code === 0) throw error;
+    // A report error must not hide a driver failure or an incomplete receipt. Successful batches still clean up, then surface the write error.
+    if (exitCode === 0) throw error;
     log(`could not write run report ${reportFile}: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
-    if (code === 0) await rm(dir, { recursive: true, force: true });
+    if (exitCode === 0) await rm(dir, { recursive: true, force: true });
   }
-  if (code === 0) return 0;
+  if (exitCode === 0) return 0;
+  if (code === 0) {
+    log(`traces kept in ${dir}; rerun with --seed ${seed}`);
+    return 1;
+  }
 
   try {
     const report = await reportedFailures(dir, fresh, regressions, log);

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -52,7 +52,9 @@ fs.writeFileSync(report + ".n", String(invocation));
 const reachesSix = (f) => JSON.parse(fs.readFileSync(dir + "/" + f, "utf8")).states.some((s) => s.n["#bigint"] === "6");
 const nl = String.fromCharCode(10);
 const statesOf = (d, f) => JSON.parse(fs.readFileSync(d + "/" + f, "utf8")).states;
-fs.appendFileSync(report, JSON.stringify({ dir, files, lengths: files.map((f) => statesOf(dir, f).length), seed: process.env.QUINT_MBT_KIT_SEED, coverage }) + nl);
+const completed = process.env.QUINT_MBT_KIT_COMPLETED;
+const logged = { dir, files, lengths: files.map((f) => statesOf(dir, f).length), seed: process.env.QUINT_MBT_KIT_SEED, coverage, completed };
+fs.appendFileSync(report, JSON.stringify(logged) + nl);
 const CHECK = "commit-delivery.applied";
 const OTHER = "queue-order";
 const traceNumber = (name) => Number(name.slice("trace_".length).split(".")[0]);
@@ -271,6 +273,34 @@ if (
     process.exit(7);
   }
 }
+if (verdict === "seed-regression") {
+  fs.mkdirSync("regressions", { recursive: true });
+  fs.copyFileSync(dir + "/" + files[0], "regressions/saved.itf.json");
+  process.exit(0);
+}
+if (verdict.startsWith("receipt-")) {
+  const fresh = files.filter((f) => f.startsWith("trace_")).sort();
+  const regressions = files.filter((f) => f.startsWith("regression_")).sort();
+  if (verdict === "receipt-exit7" && files.length === 1) {
+    process.exit(7);
+  } else if (verdict === "receipt-reverse") {
+    const crlf = String.fromCharCode(13) + nl;
+    fs.appendFileSync(completed, fresh.concat(regressions).reverse().map((name) => name + crlf + crlf).join(""));
+  } else if (verdict === "receipt-duplicate") {
+    fs.appendFileSync(completed, [fresh[0], fresh[0]].concat(regressions).join(nl) + nl);
+  } else if (verdict === "receipt-skip-regression") {
+    fs.appendFileSync(completed, fresh.join(nl) + nl);
+  } else if (verdict === "receipt-alias") {
+    fs.appendFileSync(completed, ["./" + fresh[0]].concat(fresh.slice(1)).concat(regressions).join(nl) + nl);
+  } else if (verdict === "receipt-empty") {
+    fs.writeFileSync(completed, "");
+  } else if (verdict === "receipt-absent" || verdict === "receipt-unreadable" || verdict === "receipt-exit7") {
+    fs.rmSync(completed,{force:true});
+    if (verdict !== "receipt-absent") fs.mkdirSync(completed);
+    if (verdict === "receipt-exit7") process.exit(7);
+  }
+  process.exit(0);
+}
 if (verdict === "startup") process.exit(7);
 if (verdict === "blank" || verdict === "invalid") {
   if (files.length === 1) process.exit(0);
@@ -336,7 +366,7 @@ function project(corpus: Record<string, unknown> = {}, observation = "n == 6"): 
 }
 
 function cli(dir: string, ...args: string[]) {
-  const r = spawnSync(process.execPath, [CLI, ...args], { cwd: dir, encoding: "utf8" });
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd: dir, encoding: "utf8", env: { ...process.env, QUINT_MBT_KIT_COMPLETED: join(dir, "stale-parent-receipt") } });
   return { code: r.status, stderr: r.stderr };
 }
 
@@ -345,6 +375,7 @@ function readCalls(report: string): {
   files: string[];
   lengths: number[];
   seed: string;
+  completed?: string;
   coverage?: { replayed: Record<string, number> };
 }[] {
   if (!existsSync(report)) return [];
@@ -358,6 +389,7 @@ function readCalls(report: string): {
         files: string[];
         lengths: number[];
         seed: string;
+        completed?: string;
         coverage?: { replayed: Record<string, number> };
       }];
     } catch {
@@ -478,8 +510,9 @@ test("a failed batch writes a run report, probes at most ten traces, and keeps i
   assert.ok(batch.files.every((f) => existsSync(join(batch.dir, f))));
   const coverage = JSON.parse(readFileSync(join(batch.dir, "coverage.json"), "utf8"));
   const data = readRunReport(dir);
-  assert.deepEqual(data.counts, { generated: batch.files.length, replayed: batch.files.length, regressions: 0 });
+  assert.deepEqual(data.counts, { generated: batch.files.length, supplied: batch.files.length, regressions: 0 });
   assert.deepEqual(data.coverage, coverage);
+  assert.deepEqual(data.completion, { status: "not-checked" });
   assert.equal(data.replayExitCode, 7);
 });
 
@@ -592,6 +625,7 @@ for (const { name, verdict, checksSingletons } of [
     assert.ok(batch.files.every((f) => existsSync(join(batch.dir, f))));
     const data = readRunReport(dir);
     assert.deepEqual(data.coverage, JSON.parse(readFileSync(join(batch.dir, "coverage.json"), "utf8")));
+    assert.deepEqual(data.completion, { status: "not-checked" });
     assert.equal(data.replayExitCode, checksSingletons ? 1 : null);
   });
 }
@@ -651,13 +685,14 @@ test("a run without max-samples reports coverage of every fresh trace with the o
   assert.ok(Object.keys(batch.coverage.replayed).some((u) => u.startsWith("action ")));
   const data = readRunReport(dir);
   assert.deepEqual(data, {
-    version: 1,
+    version: 2,
     corpus: "counter",
     quint: "0.35.0",
     seed: batch.seed,
     requested: { traces: 5 },
-    counts: { generated: batch.files.length, replayed: batch.files.length, regressions: 0 },
+    counts: { generated: batch.files.length, supplied: batch.files.length, regressions: 0 },
     coverage: { replayed: batch.coverage.replayed },
+    completion: { status: "unverified" },
     timingMs: data.timingMs,
     replayExitCode: 0,
   });
@@ -707,8 +742,9 @@ test("committed regression traces are rechecked against the model before the tes
   const regressionCount = batch.files.filter((file) => file.startsWith("regression_")).length;
   assert.equal(regressionCount, 1);
   assert.deepEqual(readRunReport(dir).counts, {
-    generated: 20, replayed: batch.files.length, regressions: regressionCount,
+    generated: 20, supplied: batch.files.length, regressions: regressionCount,
   });
+  assert.deepEqual(readRunReport(dir).completion, { status: "unverified" });
 
   writeFileSync(join(dir, "counter.qnt"), SPEC("n == 6", "all { n < 100, n' = n + k + 1, flag' = flag }"));
   const changed = replay(dir, "pass");
@@ -721,6 +757,64 @@ test("committed regression traces are rechecked against the model before the tes
   assert.equal(impossible.code, 1);
   assert.match(impossible.stderr, /0x7_trace_\d+\.itf\.json: step 2 is no longer possible in the model/);
 });
+
+for (const row of [
+  { verdict: "receipt-absent", kit: 1, driver: 0, report: true, shape: "files" },
+  { verdict: "receipt-empty", kit: 1, driver: 0, report: true, shape: "files" },
+  { verdict: "receipt-unreadable", kit: 1, driver: 0, report: true, shape: "error" },
+  { verdict: "receipt-exit7", kit: 7, driver: 7, report: true, shape: "exit7" },
+  { verdict: "receipt-absent", kit: 1, driver: 0, report: false, shape: "stderr" },
+] as const) {
+  test(`${row.verdict} ${row.report ? "with" : "without"} report`, (t) => {
+    const dir = project({ traces: 2 });
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const r = replay(
+      dir,
+      row.verdict,
+      "--require-completion",
+      ...(row.report ? ["--report", "run-report.json"] : []),
+    );
+    const batch = r.seen!;
+    t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+    assert.equal(r.code, row.kit, r.stderr);
+    for (const file of batch.files) {
+      assert.ok(existsSync(join(batch.dir, file)));
+    }
+    if (row.shape === "stderr") {
+      assert.ok(!existsSync(join(dir, "run-report.json")));
+      assert.equal(r.isolated.length, 0);
+      assert.ok(r.stderr.includes(batch.files[0]!));
+      return;
+    }
+    const report = readRunReport(dir);
+    assert.ok(report);
+    assert.equal(report.replayExitCode, row.driver);
+    if (row.shape === "exit7") {
+      assert.deepEqual(report.completion, { status: "not-checked" });
+      assert.match(r.stderr, /fallback unresolved/i);
+      assert.ok(r.isolated.length > 0);
+      for (const call of r.isolated) assert.equal(call.completed, undefined);
+      return;
+    }
+    assert.equal(r.isolated.length, 0);
+    const completion = report.completion;
+    if (row.shape === "error") {
+      assert.equal(completion.status, "incomplete");
+      assert.equal(typeof completion.error, "string");
+      assert.ok(completion.error.length > 0);
+      return;
+    }
+    assert.deepEqual(
+      { ...completion, missing: [...completion.missing].sort() },
+      {
+        status: "incomplete",
+        missing: [...batch.files].sort(),
+        duplicates: [],
+        unexpected: [],
+      },
+    );
+  });
+}
 
 test("configuration and usage mistakes exit with code 2", () => {
   assert.match(cli(project({ args: ["--seed", "1"] }), "run", "counter", "--", "true").stderr, /--seed is set by/);
@@ -740,6 +834,59 @@ test("--report rejects missing, empty, and repeated values without consuming the
   assert.equal(repeated.code, 2, repeated.stderr);
   assert.match(repeated.stderr, /--report may only be specified once/);
   assert.equal(repeated.seen, undefined);
+});
+
+test("opted-in completion receipts verify any order and keep incomplete batches", (t) => {
+  const dir = project({ traces: 2 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const seeded = replay(dir, "seed-regression");
+  assert.equal(seeded.code, 0, seeded.stderr);
+  assert.ok(existsSync(join(dir, "regressions", "saved.itf.json")));
+
+  const reg = "regression_saved.itf.json";
+  const counts = { generated: 2, supplied: 3, regressions: 1 };
+  const fit = /1 of 1 regression traces still fit the model/;
+
+  const pass = replay(dir, "pass", "--report", "run-report.json");
+  assert.equal(pass.code, 0, pass.stderr);
+  assert.match(pass.stderr, fit);
+  assert.deepEqual(pass.isolated, []);
+  const passBatch = pass.seen!;
+  assert.equal(passBatch.completed, undefined);
+  assert.ok(!existsSync(passBatch.dir));
+  const passReport = readRunReport(dir);
+  assert.equal(passReport.replayExitCode, 0);
+  assert.deepEqual(passReport.counts, counts);
+  assert.deepEqual(passReport.completion, { status: "unverified" });
+  const fresh = passBatch.files.filter((file) => !file.startsWith("regression_")).toSorted();
+  assert.equal(fresh.length, 2);
+  const first = fresh[0]!;
+  const second = fresh[1]!;
+
+  const check = (
+    verdict: string,
+    completion: { status: string; missing?: string[]; duplicates?: string[]; unexpected?: string[] },
+    kept: boolean,
+  ) => {
+    const r = replay(dir, verdict, "--report", "run-report.json", "--require-completion");
+    assert.equal(r.code, kept ? 1 : 0, r.stderr);
+    assert.match(r.stderr, fit);
+    assert.deepEqual(r.isolated, []);
+    const batch = r.seen!;
+    t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+    assert.equal(existsSync(batch.dir), kept);
+    assert.equal(dirname(batch.completed!), batch.dir);
+    const data = readRunReport(dir);
+    assert.equal(data.replayExitCode, 0);
+    assert.deepEqual(data.counts, counts);
+    assert.deepEqual(data.completion, completion);
+  };
+
+  check("receipt-reverse", { status: "verified" }, false);
+  check("receipt-duplicate", { status: "incomplete", missing: [second], duplicates: [first], unexpected: [] }, true);
+  check("receipt-skip-regression", { status: "incomplete", missing: [reg], duplicates: [], unexpected: [] }, true);
+  check("receipt-alias", { status: "incomplete", missing: [first], duplicates: [], unexpected: [`./${first}`] }, true);
 });
 
 const CHECK = "commit-delivery.applied";

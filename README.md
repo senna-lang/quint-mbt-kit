@@ -49,7 +49,7 @@ sequenceDiagram
     Q-->>K: Fresh ITF traces
     K->>T: Run tests with all fresh traces and saved regressions
     Note over T: The driver calls the implementation<br/>and the replay test compares the results
-    T-->>K: Exit status and optional failure reports
+    T-->>K: Exit status, optional failure reports, and an optional completion receipt
     opt Batch fails, the structured report is not malformed, and no saved regression already explains it
         K->>T: Replay a fresh failure candidate alone
         T-->>K: Whether it fails consistently
@@ -68,7 +68,7 @@ sequenceDiagram
             end
         end
     end
-    K-->>U: Test exit status
+    K-->>U: Exit status, or 1 when an opted-in receipt is invalid
 ```
 
 The test reads the directory from `QUINT_MBT_KIT_TRACES`. It can append failed filenames to `QUINT_MBT_KIT_FAILED`, or comparison records to `QUINT_MBT_KIT_FAILURES`, so the kit can skip searching. An absent or empty comparison report keeps the failure path above. A malformed one does not: no fallback or save, and the batch exit code is unchanged. The kit does not call your implementation directly.
@@ -119,7 +119,7 @@ Run the kit only with inputs you trust: the replay command is executed locally, 
 ## Run
 
 ```sh
-quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command...>
+quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] [--require-completion] [--report <file>] -- <command...>
 ```
 
 1. Rechecks every committed regression trace against the current model (see below) and stops if one no longer fits.
@@ -133,8 +133,11 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
    | `QUINT_MBT_KIT_FAILED` | optional: append failed trace filenames to this file, one per line |
    | `QUINT_MBT_KIT_FAILURES` | optional JSON Lines on this per-invocation path, one record for the first failing comparison per trace. Absent or empty keeps legacy filename and fallback behavior; a malformed line leaves diagnostics unresolved |
    | `QUINT_MBT_KIT_SEED` | the seed |
+   | `QUINT_MBT_KIT_COMPLETED` | only an opted-in batch: a fresh receipt path in the trace directory. Absent for legacy runs and for singleton diagnostic reruns |
 
-5. If the command succeeds, deletes the directory. If it fails, the batch directory is kept and the seed is printed to rerun with. The steps below apply only when `QUINT_MBT_KIT_FAILURES` is absent, empty, or made only of comparison records. Any other non-empty line makes diagnostics unresolved: the kit does not replay traces alone, fall back, shrink, or save a regression, even if `QUINT_MBT_KIT_FAILED` names a trace. Records before and after that line are not evidence. The batch exit code is unchanged.
+5. On child exit 0 without `--require-completion`, the batch directory is deleted. If the command exits 0, `--require-completion` checks `QUINT_MBT_KIT_COMPLETED` before cleanup. The receipt must list each supplied basename, including prefixed regressions, exactly once in any order. Empty lines are ignored; LF and CRLF are accepted; nothing is trimmed or normalized. A matching receipt deletes the directory. An absent or empty receipt is incomplete and lists every supplied name under `missing`. Any other read error is incomplete with `error`. An invalid receipt keeps the directory and diagnostics, skips shrinking, fallback, and saving, and the CLI exits 1, even without `--report`.
+
+   On a nonzero child exit or a signal, the receipt is ignored, the directory is kept, the seed is printed, and existing failure diagnostics are unchanged. The steps below apply only when `QUINT_MBT_KIT_FAILURES` is absent, empty, or made only of comparison records. Any other non-empty line makes diagnostics unresolved: the kit does not replay traces alone, fall back, shrink, or save a regression, even if `QUINT_MBT_KIT_FAILED` names a trace. Records before and after that line are not evidence. The batch exit code is unchanged.
    - if either report names a supplied trace, names each failed regression. If only fresh traces were named, takes the first by trace number;
    - if the command named no trace from the batch, tries up to 10 of them one at a time: committed regressions in filename order, then fresh traces in trace-number order. It looks for a trace that consistently returns the batch's exit code and another that consistently passes. If either candidate fails its confirmation, the search continues within the same 10-trace limit. Without a passing comparison, the kit cannot distinguish a trace failure from a startup or build failure and saves nothing. If all probed traces pass, the failure may require multiple traces. The kit reports whether the limit left traces untested;
    - unless a committed regression already catches the failure, confirms the selected fresh trace on its own and saves the full trace to `regressions/<seed>_trace_<n>.itf.json` **before** trying to shrink it.
@@ -156,7 +159,7 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] -- <command..
 
    The recorded `nondet` picks are kept as they are, so a smaller value is never tried. A shorter candidate must reproduce `reproduce` times before it atomically replaces the saved original. If shrinking is interrupted or the candidate is unstable, the full trace remains usable. `--no-shrink` stops after saving the confirmed original.
 
-The command's exit code is returned. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed, original file).
+The command's exit code is returned, unless an opted-in exit 0 has an invalid receipt, in which case the CLI exits 1. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed, original file).
 
 ### What the test has to do
 
@@ -172,6 +175,24 @@ if err := replay(file); err != nil {
     t.Fatal(err)
 }
 ```
+
+When `QUINT_MBT_KIT_COMPLETED` is set, append the exact supplied basename only after every comparison for that trace. Propagate a comparison or append failure:
+
+```sh
+receipt=${QUINT_MBT_KIT_COMPLETED-}
+for f in "$QUINT_MBT_KIT_TRACES"/*.itf.json; do
+  replay_and_compare "$f" || exit $?
+  if [ -n "$receipt" ]; then
+    printf '%s\n' "${f##*/}" >> "$receipt" || exit $?
+  fi
+done
+```
+
+### Run report
+
+`--report <file>` writes report v2. `counts.replayed` is replaced by `counts.supplied`: fresh traces generated for the batch plus supplied regressions, not proof they were replayed. `counts` is `{generated, supplied, regressions}`. The `coverage` shape and `coverage.json` are unchanged.
+
+Top-level `completion.status` is `unverified` (default successful batch), `verified` (opted in and complete), `incomplete` (opted in, exit 0; `missing`, `duplicates`, and `unexpected` are always present, even when empty, plus optional `error`), or `not-checked` (nonzero or signal). The driver attests that comparisons ran; the receipt cannot prove their quality or execution. `replayExitCode` is the raw child code: `0` when incomplete, `null` on a signal.
 
 ### After a failure
 
@@ -222,7 +243,7 @@ These units are generic, so they cannot see scenarios that combine several value
 quint-mbt-kit coverage <dir>   # report the coverage of the ITF traces in a directory
 ```
 
-Exit codes: 0 success, 1 a failed Quint run or an observation reached by too few traces, 2 a usage or configuration error; `run` otherwise returns the command's code.
+Exit codes: 0 success, 1 a failed Quint run, an observation reached by too few traces, or an incomplete receipt, 2 a usage or configuration error; a signal maps to 1; `run` otherwise returns the command's code.
 
 ## Example CI
 
