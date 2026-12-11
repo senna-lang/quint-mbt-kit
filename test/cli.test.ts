@@ -340,6 +340,7 @@ if (verdict === "signal-batch" || verdict === "signal-singleton") {
   const failing = verdict === "six" || verdict === "silent-six" || (verdict === "together" && files.length > 1) || (verdict === "flaky" && invocation % 2 === 1);
   const failed = failing ? files.filter(reachesSix) : [];
   if (verdict !== "silent-six") for (const f of failed) fs.appendFileSync(process.env.QUINT_MBT_KIT_FAILED, f + "\\n");
+  for (const f of failed) console.error(f + " fails with " + statesOf(dir, f).length + " states");
   process.exit(failed.length > 0 ? (verdict === "silent-six" ? 7 : 1) : 0);
 }
 `;
@@ -424,7 +425,7 @@ const regressions = (dir: string) =>
 
 test("a fresh trace the test reports as failed is saved and replayed by later runs with any seed", () => {
   const dir = project();
-  const first = replay(dir, "six");
+  const first = replay(dir, "six", "--report", "run-report.json");
   assert.equal(first.code, 1, first.stderr);
   const saved = regressions(dir);
   assert.equal(saved.length, 1, "one failing run keeps one trace");
@@ -445,6 +446,21 @@ test("a fresh trace the test reports as failed is saved and replayed by later ru
   const actions = doc.states.map((s: Record<string, string>) => s["mbt::actionTaken"]);
   assert.deepEqual(new Set(actions.slice(1)), new Set(["add"]), "the toggles in between are removed");
   assert.match(first.stderr, /rerun with --seed 0x7/);
+
+  // What the saved trace does, and what the test said when it failed on it alone.
+  const steps = doc.states.map((s: { "mbt::nondetPicks": { k: { value: { "#bigint": string } } } }, i: number) =>
+    i === 0 ? "init" : `add k=${s["mbt::nondetPicks"].k.value["#bigint"]}`
+  );
+  assert.match(first.stderr, new RegExp(`its steps:\\n${steps.map((s: string, i: number) => `  ${i}\\. ${s}`).join("\\n")}\\n`));
+  const file = saved[0]!.slice("0x7_".length);
+  assert.match(first.stderr, new RegExp(`the test's output replaying it alone:\\n  \\| ${file} fails with ${counts.length} states`));
+  const written = readRunReport(dir).saved;
+  assert.ok(written.path.endsWith(join("regressions", saved[0]!)), written.path);
+  assert.equal(written.trace, file);
+  assert.equal(written.steps, counts.length - 1);
+  assert.ok(written.originalSteps > written.steps);
+  assert.deepEqual(written.actions, steps);
+  assert.match(written.testOutput, new RegExp(`fails with ${counts.length} states`));
 
   const second = replay(dir, "pass", "--seed", "0x99");
   assert.equal(second.code, 0, second.stderr);

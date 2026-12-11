@@ -13,7 +13,7 @@ import { basename, dirname, join } from "node:path";
 import { type Config, type Corpus, type ObservationRequirement, UsageError } from "./config.ts";
 import { type ItfTrace, report, unitsOf } from "./coverage.ts";
 import { replaySteps, revalidate } from "./model.ts";
-import { capture, quintCommand, runExitCode } from "./toolchain.ts";
+import { capture, quintCommand, runCaptured, runExitCode } from "./toolchain.ts";
 
 export class CheckFailure extends Error {
   override name = "CheckFailure";
@@ -424,6 +424,24 @@ const FALLBACK_PROBES = 10;
 
 type TraceState = Record<string, unknown>;
 
+/** Lines of the test's output shown in the log for a saved trace; the report holds all of it. */
+const OUTPUT_TAIL = 40;
+
+/** One line per state: the action taken, then the `nondet` values Quint recorded with it. */
+function stepsOf(states: readonly TraceState[]): string[] {
+  return states.map((state) => {
+    const picks = Object.entries((state["mbt::nondetPicks"] ?? {}) as Record<string, { tag?: string; value?: unknown }>)
+      .filter(([, v]) => v.tag === "Some")
+      .map(([name, v]) => `${name}=${itfText(v.value)}`);
+    return [String(state["mbt::actionTaken"]), ...picks].join(" ");
+  });
+}
+
+function itfText(v: unknown): string {
+  if (v !== null && typeof v === "object" && "#bigint" in v) return String(v["#bigint"]);
+  return JSON.stringify(v);
+}
+
 /** Replays one trace, edited or not, as the only trace in a scratch directory. */
 interface AloneReplay {
   exitCode(states: readonly TraceState[]): Promise<number | null>;
@@ -431,6 +449,8 @@ interface AloneReplay {
   /** Comparison misses recorded by `fails` since the last call. */
   takeMisses(): readonly ReplayMiss[];
   readonly replays: number;
+  /** The test's output from the last replay `fails` counted as a failure. */
+  readonly lastFailure: string;
 }
 
 type ReplayMiss =
@@ -467,23 +487,50 @@ function aloneReplay(
   expected: ReplayExpectation = {},
 ): AloneReplay {
   let replays = 0;
+  let lastFailure = "";
   const misses: ReplayMiss[] = [];
   const expectedCheck = expected.check;
-  async function runOnce(states: readonly TraceState[]): Promise<{ code: number | null; failure: ObservedFailure | undefined }> {
+  async function runOnce(
+    states: readonly TraceState[],
+  ): Promise<{ code: number | null; output: string; failure: ObservedFailure | undefined }> {
     replays++;
     const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-alone-"));
     try {
       await writeFile(join(dir, file), JSON.stringify({ ...doc, states }));
-      const code = await runExitCode(replay.program, argsFor(replay, dir), "ignore", replayEnv(replay, dir));
+      const { code, output } = await runCaptured(replay.program, argsFor(replay, dir), replayEnv(replay, dir));
       const failure = expectedCheck === undefined ? undefined : await observedFailure(dir, file);
-      return { code, failure };
+      return { code, output, failure };
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   }
+  /** Whether one replay reproduces the expected failure. */
+  function reproduces(code: number | null, failure: ObservedFailure | undefined): boolean {
+    if (expectedCheck !== undefined) {
+      if (code === null) {
+        misses.push({ kind: "signal" });
+        return false;
+      }
+      if (code === 0) {
+        misses.push({ kind: "zero" });
+        return false;
+      }
+      if (failure !== undefined && failure.kind === "check" && failure.check === expectedCheck) return true;
+      if (failure !== undefined && failure.kind === "check") misses.push({ kind: "check", check: failure.check });
+      else if (failure?.kind === "malformed") misses.push({ kind: "malformed" });
+      else misses.push({ kind: "missing" });
+      return false;
+    }
+    // A signal has no exit code. Filename-only reports still treat that as a failure;
+    // fallback requires the exact batch code, which a signal never equals.
+    return expected.exitCode === undefined ? code !== 0 : code === expected.exitCode;
+  }
   return {
     get replays() {
       return replays;
+    },
+    get lastFailure() {
+      return lastFailure;
     },
     async exitCode(states) {
       return (await runOnce(states)).code;
@@ -492,25 +539,10 @@ function aloneReplay(
       return misses.splice(0);
     },
     async fails(states) {
-      const { code, failure } = await runOnce(states);
-      if (expectedCheck !== undefined) {
-        if (code === null) {
-          misses.push({ kind: "signal" });
-          return false;
-        }
-        if (code === 0) {
-          misses.push({ kind: "zero" });
-          return false;
-        }
-        if (failure !== undefined && failure.kind === "check" && failure.check === expectedCheck) return true;
-        if (failure !== undefined && failure.kind === "check") misses.push({ kind: "check", check: failure.check });
-        else if (failure?.kind === "malformed") misses.push({ kind: "malformed" });
-        else misses.push({ kind: "missing" });
-        return false;
-      }
-      // A signal has no exit code. Filename-only reports still treat that as a failure;
-      // fallback requires the exact batch code, which a signal never equals.
-      return expected.exitCode === undefined ? code !== 0 : code === expected.exitCode;
+      const { code, output, failure } = await runOnce(states);
+      const failed = reproduces(code, failure);
+      if (failed) lastFailure = output;
+      return failed;
     },
   };
 }
@@ -775,7 +807,7 @@ async function confirmReported(trace: TraceReplay, n: number, log: Log): Promise
 }
 
 /**
- * Shrinks a confirmed original. Returns a shorter document only when that
+ * Shrinks a confirmed original. Returns the shorter states only when that
  * candidate passes every final reproduction check; otherwise the already saved
  * original stays in place.
  */
@@ -784,7 +816,7 @@ async function shrinkConfirmed(
   corpus: Corpus,
   trace: TraceReplay,
   log: Log,
-): Promise<Record<string, unknown> | undefined> {
+): Promise<readonly TraceState[] | undefined> {
   const { file, doc, alone, expectedExitCode, expectedCheck } = trace;
   const n = corpus.reproduce;
   const original = doc.states;
@@ -808,7 +840,7 @@ async function shrinkConfirmed(
     }
     return undefined;
   }
-  return { ...doc, states: shrunk };
+  return shrunk;
 }
 
 interface NamedFailures {
@@ -919,7 +951,7 @@ export async function run(
   // The receipt path is inside the fresh temp dir, so the name is new and not created here.
   const env = replayEnv(replay, dir, requireCompletion ? join(dir, COMPLETED_FILE) : undefined);
   const replayStarted = measure ? performance.now() : 0;
-  const code = await runExitCode(program, replayArgs, "inherit", env);
+  const code = await runExitCode(program, replayArgs, env);
   const replayEnded = measure ? performance.now() : 0;
 
   // Supplied names and the receipt are touched only after an opted-in zero exit.
@@ -942,22 +974,21 @@ export async function run(
     }
   }
 
+  const reportBody = {
+    version: 3,
+    corpus: corpus.name,
+    quint: config.quint,
+    seed: seed ?? null,
+    source,
+    requested: { traces: corpus.traces },
+    counts: { generated: fresh.length, supplied: fresh.length + regressions.length, regressions: regressions.length },
+    coverage,
+    timingMs: { generate: generateMs, replay: replayEnded - replayStarted, batch: replayEnded - batchStarted },
+    replayExitCode: code,
+    completion,
+  };
   try {
-    if (reportFile !== undefined) {
-      await writeFile(reportFile, JSON.stringify({
-        version: 3,
-        corpus: corpus.name,
-        quint: config.quint,
-        seed: seed ?? null,
-        source,
-        requested: { traces: corpus.traces },
-        counts: { generated: fresh.length, supplied: fresh.length + regressions.length, regressions: regressions.length },
-        coverage,
-        timingMs: { generate: generateMs, replay: replayEnded - replayStarted, batch: replayEnded - batchStarted },
-        replayExitCode: code,
-        completion,
-      }, null, 2) + "\n");
-    }
+    if (reportFile !== undefined) await writeFile(reportFile, JSON.stringify(reportBody, null, 2) + "\n");
   } catch (error) {
     // A report error must not hide a driver failure or an incomplete receipt. Successful batches still clean up, then surface the write error.
     if (exitCode === 0) throw error;
@@ -1009,12 +1040,14 @@ export async function run(
             const target = await regressionTarget(corpus, seed, trace.file);
             await writeAtomically(target, regressionContents(config, corpus, seed, trace.file, trace.doc));
             log(`saved ${target}`);
+            let saved = { states: trace.doc.states, testOutput: trace.alone.lastFailure };
             if (options.shrink) {
               try {
                 const shorter = await shrinkConfirmed(config, corpus, trace, log);
                 if (shorter) {
-                  await writeAtomically(target, regressionContents(config, corpus, seed, trace.file, shorter));
+                  await writeAtomically(target, regressionContents(config, corpus, seed, trace.file, { ...trace.doc, states: shorter }));
                   log(`replaced ${target} with the shorter trace`);
+                  saved = { states: shorter, testOutput: trace.alone.lastFailure };
                 }
               } catch (error) {
                 log(
@@ -1022,6 +1055,25 @@ export async function run(
                     `the saved original remains`,
                 );
               }
+            }
+            const actions = stepsOf(saved.states);
+            log(`its steps:\n${actions.map((a, i) => `  ${i}. ${a}`).join("\n")}`);
+            const lines = saved.testOutput.trimEnd().split("\n");
+            const shown = lines.slice(-OUTPUT_TAIL);
+            const cut = lines.length > shown.length ? ` (last ${OUTPUT_TAIL} lines)` : "";
+            log(`the test's output replaying it alone${cut}:\n${shown.map((l) => `  | ${l}`).join("\n")}`);
+            if (reportFile !== undefined) {
+              const savedReport = {
+                path: target,
+                trace: trace.file,
+                originalSteps: trace.doc.states.length - 1,
+                steps: saved.states.length - 1,
+                actions,
+                testOutput: saved.testOutput,
+              };
+              await writeFile(reportFile, JSON.stringify({ ...reportBody, saved: savedReport }, null, 2) + "\n").catch((error: Error) =>
+                log(`could not write run report ${reportFile}: ${error.message}`)
+              );
             }
           }
         }

@@ -161,6 +161,20 @@ quint-mbt-kit run <corpus> [--seed <n>] [--itf <dir> [--observations <file>]] [-
 
    The recorded `nondet` picks are kept as they are, so a smaller value is never tried. A shorter candidate must reproduce `reproduce` times before it atomically replaces the saved original. If shrinking is interrupted or the candidate is unstable, the full trace remains usable. `--no-shrink` stops after saving the confirmed original.
 
+   Once a trace is saved, the log shows the steps of the saved version (the action taken, then the `nondet` values Quint recorded) and the test's own output from replaying it alone, so the failure message describes the trace that was kept rather than the long one the batch started from:
+
+   ```text
+   saved regressions/0x7_trace_4.itf.json
+   replaced regressions/0x7_trace_4.itf.json with the shorter trace
+   its steps:
+     0. init
+     1. add k=2
+     2. add k=2
+     3. add k=2
+   the test's output replaying it alone:
+     | state mismatch at step 3: n expected 6, got 7
+   ```
+
 The command's exit code is returned, unless an opted-in exit 0 has an invalid receipt, in which case the CLI exits 1. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed when known, original file).
 
 ### What the test has to do
@@ -195,6 +209,8 @@ done
 `--report <file>` writes report v3. `counts` is `{generated, supplied, regressions}`: `generated` is the number of fresh traces, whether Quint generated them or `--itf` supplied them, and `supplied` adds the regressions; it is not proof they were replayed. `seed` is `null` when `--itf` is given without `--seed`. `source` says where the fresh traces came from: `{ kind: "generate", seed, fixedSeed }`, where `fixedSeed` is `true` when no `--seed` was given and the corpus's configured seed was used (so a job meant to explore can check it never ran on the fixed one), or `{ kind: "itf", dir, seed?, observations? }`. `timingMs.generate` is the time spent generating or copying them. The `coverage` shape and `coverage.json` are unchanged.
 
 Top-level `completion.status` is `unverified` (default successful batch), `verified` (opted in and complete), `incomplete` (opted in, exit 0; `missing`, `duplicates`, and `unexpected` are always present, even when empty, plus optional `error`), or `not-checked` (nonzero or signal). The driver attests that comparisons ran; the receipt cannot prove their quality or execution. `replayExitCode` is the raw child code: `0` when incomplete, `null` on a signal.
+
+When a trace is saved, the report also has `saved`: `path`, `trace`, `originalSteps`, `steps`, `actions` (the steps as logged) and `testOutput` (the test's full output replaying the saved trace alone).
 
 ### After a failure
 
