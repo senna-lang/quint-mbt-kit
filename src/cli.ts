@@ -4,8 +4,10 @@
 // An opted-in batch that exits 0 with an invalid completion receipt returns 1.
 // Progress goes to stderr.
 
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { CONFIG_FILE, type Config, type Corpus, loadConfig, UsageError } from "./config.ts";
+import { AGENT_HINT, list, show } from "./docs.ts";
 import { coverageOf, run, type Source } from "./run.ts";
 
 const RUN_USAGE =
@@ -13,7 +15,11 @@ const RUN_USAGE =
 
 const HELP = `Usage: quint-mbt-kit [--config <file>] <command>
 
+${AGENT_HINT}
+
 Commands:
+  docs list                  list the documentation (JSON: name and when to read it)
+  docs show <name>           print one document
   coverage <dir>             report the coverage of the ITF traces in a directory
   ${RUN_USAGE}
                              take fresh traces, add the regression traces, then run
@@ -34,7 +40,7 @@ Commands:
                              Use --report to save JSON counts, coverage, timings, the batch exit
                              code, and completion. Relative paths resolve from the current directory.
 
-The config file defaults to ./${CONFIG_FILE}.`;
+The config file defaults to ./${CONFIG_FILE}. --version prints the version.`;
 
 const log = (line: string) => process.stderr.write(`${line}\n`);
 
@@ -47,6 +53,11 @@ async function main(argv: readonly string[]): Promise<number> {
       const v = argv[++i];
       if (v === undefined) throw new UsageError("--config needs a value");
       configFile = v;
+    } else if (arg === "--version" || arg === "-v") {
+      const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+      process.stdout.write(`quint-mbt-kit ${pkg.version}\n`);
+      log(AGENT_HINT);
+      return 0;
     } else if (arg.startsWith("-") && arg !== "-h" && arg !== "--help") {
       throw new UsageError(`unknown option ${arg}`);
     } else break;
@@ -55,6 +66,13 @@ async function main(argv: readonly string[]): Promise<number> {
   const rest = argv.slice(i + 1);
   if (command === undefined || command === "help" || command === "-h" || command === "--help") {
     process.stdout.write(`${HELP}\n`);
+    return 0;
+  }
+  if (command === "docs") {
+    const [sub, name, ...extra] = rest;
+    if (sub === "list" && name === undefined) process.stdout.write(`${await list()}\n`);
+    else if (sub === "show" && name !== undefined && extra.length === 0) process.stdout.write(`${await show(name)}\n`);
+    else throw new UsageError("usage: docs list | docs show <name>");
     return 0;
   }
   if (command === "coverage") {
@@ -116,5 +134,6 @@ try {
 } catch (e) {
   const err = e as Error;
   log(`quint-mbt-kit: ${err.message}`);
+  log("Run `quint-mbt-kit docs show troubleshooting` for causes and fixes; `quint-mbt-kit docs list` lists all documentation.");
   process.exitCode = err instanceof UsageError ? 2 : 1;
 }

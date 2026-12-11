@@ -1427,3 +1427,36 @@ test("interrupting shrink leaves the original regression present and parseable",
   }
   assert.equal(readFileSync(savedPath, "utf8"), before, "stopping shrink does not replace or truncate the original");
 });
+
+test("docs list names every shipped document with a description, and docs show prints one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "quint-mbt-kit-docs-"));
+  const listed = spawnSync(process.execPath, [CLI, "docs", "list"], { cwd: dir, encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  const { results, help } = JSON.parse(listed.stdout);
+  const shipped = readdirSync(fileURLToPath(new URL("../docs/", import.meta.url))).map((f) => f.replace(/\.md$/, "")).sort();
+  assert.deepEqual(results.map((r: { name: string }) => r.name), shipped);
+  for (const r of results) assert.ok(r.description.length > 20, r.name);
+  assert.match(help, /docs show <name>/);
+
+  const shown = spawnSync(process.execPath, [CLI, "docs", "show", "replay-test"], { cwd: dir, encoding: "utf8" });
+  assert.equal(shown.status, 0);
+  assert.match(shown.stdout, /^# The replay test/);
+  assert.match(shown.stdout, /QUINT_MBT_KIT_FAILED/);
+
+  const unknown = spawnSync(process.execPath, [CLI, "docs", "show", "nope"], { cwd: dir, encoding: "utf8" });
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.stderr, /no document nope; known: .*troubleshooting/);
+});
+
+test("--version, --help and errors point a coding agent to the docs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "quint-mbt-kit-docs-"));
+  const version = spawnSync(process.execPath, [CLI, "--version"], { cwd: dir, encoding: "utf8" });
+  assert.equal(version.status, 0);
+  assert.match(version.stdout, /^quint-mbt-kit \d+\.\d+\.\d+/);
+  assert.match(version.stderr, /coding agent, run `quint-mbt-kit docs list`/);
+  const help = spawnSync(process.execPath, [CLI, "--help"], { cwd: dir, encoding: "utf8" });
+  assert.match(help.stdout, /coding agent, run `quint-mbt-kit docs list`/);
+  const failed = spawnSync(process.execPath, [CLI, "run", "counter", "--", "true"], { cwd: dir, encoding: "utf8" });
+  assert.equal(failed.status, 2);
+  assert.match(failed.stderr, /quint-mbt-kit docs show troubleshooting/);
+});

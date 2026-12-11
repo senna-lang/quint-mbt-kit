@@ -166,7 +166,13 @@ function checkObservations(corpus: Corpus, required: ObservationRequirement, lin
     if (n === 0) short.push(`${name} in no trace`);
     else if (n / m < min) short.push(`${name} in ${n} of ${m} traces, below the required ${min * 100}%`);
   }
-  if (short.length > 0) throw new CheckFailure(`${corpus.name}: ${where}, Quint observed ${short.join("; ")}`);
+  if (short.length > 0) {
+    throw new CheckFailure(
+      `${corpus.name}: ${where}, Quint observed ${short.join("; ")}\n` +
+        `The share is the user's decision. If you are a coding agent, report the measured share to the user ` +
+        `and leave requireObservations as it is (quint-mbt-kit docs show observations).`,
+    );
+  }
 }
 
 /** Reports and records how many fresh traces reached each coverage unit. */
@@ -764,7 +770,8 @@ async function checkRegressions(config: Config, corpus: Corpus, files: readonly 
   if (stale.length > 0) {
     throw new CheckFailure(
       `regression traces that no longer fit the model:\n  ${stale.join("\n  ")}\n` +
-        `delete each one, or reproduce its scenario with the current model and save that instead`,
+        `delete each one, or reproduce its scenario with the current model and save that instead. ` +
+        `If you are a coding agent, ask the user which, before changing any regression trace (quint-mbt-kit docs show regressions).`,
     );
   }
   const valid = [...verdicts.values()].filter((v) => v.kind === "valid").length;
@@ -1062,6 +1069,10 @@ export async function run(
             const shown = lines.slice(-OUTPUT_TAIL);
             const cut = lines.length > shown.length ? ` (last ${OUTPUT_TAIL} lines)` : "";
             log(`the test's output replaying it alone${cut}:\n${shown.map((l) => `  | ${l}`).join("\n")}`);
+            log(
+              `commit the saved trace if this is a bug in the code; delete it if the model or the driver is wrong. ` +
+                `If you are a coding agent, show the user the steps and output above and let them decide.`,
+            );
             if (reportFile !== undefined) {
               const savedReport = {
                 path: target,
