@@ -7,7 +7,7 @@
 // replayed whatever the seed.
 
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { type Config, type Corpus, type ObservationRequirement, UsageError } from "./config.ts";
@@ -42,9 +42,18 @@ export type Source =
 /** Lines of Quint's run output worth showing. */
 const QUINT_REPORT = /^\[(?:ok|warning)\]|was observed in/;
 
-/** The arguments that reproduce a run's fresh traces. */
+/** A command-line word as a POSIX shell reads it back. */
+function shellWord(word: string): string {
+  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+}
+
+/** The arguments that reproduce a run's fresh traces: the only place that spells them out. */
 function rerunHint(source: Source): string {
-  return source.kind === "generate" ? `--seed ${source.seed}` : `--itf ${source.dir}`;
+  if (source.kind === "generate") return `--seed ${source.seed}`;
+  const words = ["--itf", source.dir];
+  if (source.seed !== undefined) words.push("--seed", source.seed);
+  if (source.observations !== undefined) words.push("--observations", source.observations);
+  return words.map(shellWord).join(" ");
 }
 
 /** The fresh traces of a batch, their coverage, and how long providing them took. */
@@ -84,18 +93,15 @@ async function generate(
 }
 
 /**
- * Copies a supplied batch of ITF files into `dir`, leaving the originals alone,
- * and reports its coverage. Quint is not run: with `requireObservations`, the
- * counts come from the output of the `quint run` that wrote the batch.
+ * Checks a supplied batch of ITF files and returns their names, before anything
+ * runs or is created. Quint is not run: with `requireObservations`, the counts
+ * come from the output of the `quint run` that wrote the batch.
  */
-async function consume(
-  corpus: Corpus,
-  source: Source & { kind: "itf" },
-  dir: string,
-  measure: boolean,
-  log: Log,
-): Promise<FreshTraces> {
-  const started = measure ? performance.now() : 0;
+async function inspectSupplied(corpus: Corpus, source: Source & { kind: "itf" }, log: Log): Promise<string[]> {
+  const [dir, regressions] = await Promise.all([source.dir, corpus.regressions].map((p) => realpath(p).catch(() => p)));
+  if (dir === regressions) {
+    throw new UsageError(`--itf ${source.dir} is the corpus's regressions directory, where failures are saved; pass a batch directory`);
+  }
   const fresh = await itfFiles(source.dir);
   if (fresh.length === 0) throw new UsageError(`no *.itf.json files in ${source.dir}`);
   const clash = fresh.find((f) => f.startsWith(REGRESSION_PREFIX));
@@ -139,6 +145,12 @@ async function consume(
     }
     checkObservations(corpus, required, lines, `in ${source.observations}`);
   }
+  return fresh;
+}
+
+/** Copies an inspected batch into `dir`, leaving the originals alone, and reports its coverage. */
+async function copySupplied(source: Source & { kind: "itf" }, fresh: string[], dir: string, measure: boolean, log: Log): Promise<FreshTraces> {
+  const started = measure ? performance.now() : 0;
   for (const file of fresh) await copyFile(join(source.dir, file), join(dir, file));
   const coverage = await writeCoverage(dir, fresh, log);
   return { fresh, coverage, generateMs: measure ? performance.now() - started : 0 };
@@ -940,6 +952,10 @@ export async function run(
 
   const regressions = await itfFiles(corpus.regressions);
   const batchStarted = measure ? performance.now() : 0;
+  if (source.kind === "itf") {
+    log(`${corpus.name}: traces from ${source.dir}, ${seed === undefined ? "generating seed not given" : `seed ${seed}`}`);
+  }
+  const supplied = source.kind === "itf" ? await inspectSupplied(corpus, source, log) : [];
   await checkRegressions(config, corpus, regressions, log);
   const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
   let taken: FreshTraces;
@@ -947,8 +963,7 @@ export async function run(
     log(`${corpus.name}: seed ${source.seed}${source.fixedSeed ? " (the corpus's fixed seed; pass --seed to explore others)" : ""}`);
     taken = await generate(config, corpus, source.seed, dir, measure, log);
   } else {
-    log(`${corpus.name}: traces from ${source.dir}, ${seed === undefined ? "generating seed not given" : `seed ${seed}`}`);
-    taken = await consume(corpus, source, dir, measure, log);
+    taken = await copySupplied(source, supplied, dir, measure, log);
   }
   const { fresh, coverage, generateMs } = taken;
   for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));

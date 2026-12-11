@@ -922,6 +922,7 @@ test("with --itf and --seed, the saved trace records the generator's seed", (t) 
   const [saved] = regressions(dir);
   assert.match(saved!, /^0x5_Counter-\d+\.itf\.json$/);
   assert.equal(JSON.parse(readFileSync(join(dir, "regressions", saved!), "utf8"))["#meta"]["quint-mbt-kit"].seed, "0x5");
+  assert.match(r.stderr, new RegExp(`rerun with --itf ${itf} --seed 0x5\\n`), "the rerun hint keeps the seed");
 });
 
 test("with --itf, requireObservations uses the generator's Quint counts and never counts the files", (t) => {
@@ -950,15 +951,28 @@ test("with --itf, requireObservations uses the generator's Quint counts and neve
   assert.equal(ok.code, 0, ok.stderr);
 });
 
-test("--itf refuses traces without MBT metadata, such as quint test output", (t) => {
+test("--itf refuses traces without MBT metadata, such as quint test output, before creating anything", (t) => {
   const dir = project();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const itf = join(dir, "tests");
   mkdirSync(itf);
   writeFileSync(join(itf, "sixRun_0.itf.json"), JSON.stringify({ states: [{ n: { "#bigint": "0" }, flag: false }] }));
+  const temps = () => readdirSync(tmpdir()).filter((f) => f.startsWith("quint-mbt-kit-") && !f.startsWith("quint-mbt-kit-test-")).sort();
+  const before = temps();
   const r = replay(dir, "pass", "--itf", itf);
   assert.equal(r.code, 2);
   assert.match(r.stderr, /sixRun_0\.itf\.json: states lack mbt::actionTaken/);
+  assert.equal(r.seen, undefined);
+  assert.deepEqual(temps(), before, "a refused batch leaves no temporary directory");
+});
+
+test("--itf refuses the corpus's regressions directory, where failures are saved", (t) => {
+  const dir = project();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "regressions"));
+  const r = replay(dir, "pass", "--itf", join(dir, "regressions"));
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /is the corpus's regressions directory/);
   assert.equal(r.seen, undefined);
 });
 

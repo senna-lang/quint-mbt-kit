@@ -23,5 +23,6 @@ description: Causes and fixes for quint-mbt-kit errors and surprising results. U
 | `ignored unknown trace in $QUINT_MBT_KIT_FAILED` | the test named a file not in the batch | append the file's base name, as found in the directory |
 | `incomplete completion receipt` | with `--require-completion`, the test exited 0 without listing every supplied trace once | append each basename after its comparisons; propagate failures |
 | `states lack mbt::actionTaken` | `--itf` got traces from `quint test` | generate with `quint run --mbt`, or let quint-mbt-kit generate |
+| `is the corpus's regressions directory` | `--itf` points at the directory saved failures go to | pass the batch directory; regressions are added to every run anyway |
 | `requireObservations needs Quint's counts` | `--itf` without `--observations` | pass the generator's `quint run` output, or generate with quint-mbt-kit |
 | `quint run failed ... (exit 1)` with an npm error | npx could not fetch Quint | check network access, and that the `quint` version exists |
