@@ -20,7 +20,7 @@ If a new trace exposes a reproducible failure, the kit can shorten it to make it
 
 | PBT practice | What it guards against | In quint-mbt-kit |
 | --- | --- | --- |
-| New random inputs on each run, with the seed printed for replay | One fixed seed replays the same scenarios forever | `run --new-seed`; rerun any run exactly with `--seed` |
+| New random inputs on each run, with the seed printed for replay | One fixed seed replays the same scenarios forever | Pass a new `--seed` on each run (see [Random exploration](#random-exploration)); rerun any run exactly with the same `--seed`. A different seed does not guarantee different behaviour, so coverage is measured on the traces themselves |
 | Failing examples are saved and always replayed (Hypothesis's database, proptest's regression files) | A bug found once with a random seed is never seen again, and can come back unnoticed | Regression traces, committed and replayed on every run |
 | Shrinking | A long failing trace hides its cause | Remove steps while keeping a model-valid trace that still fails. The recorded input values are not changed. |
 | Flaky detection (Hypothesis) | Saving a failure that does not repeat | A failed trace is replayed alone several times before it is saved |
@@ -110,7 +110,7 @@ Run the kit only with inputs you trust: the replay command is executed locally, 
 | `quint` | exact Quint version |
 | `spec` | the specification |
 | `args` | Extra `quint run` arguments. `--max-samples` defaults to `traces` unless you set it here. The kit sets `--seed`, `--n-traces`, `--out-itf` and `--mbt` and rejects them here. |
-| `seed` | the seed used unless `run` is given `--seed` or `--new-seed` |
+| `seed` | the fixed seed, used when `run` generates the traces and is not given `--seed` |
 | `traces` | number of fresh traces to request from Quint |
 | `regressions` | directory of committed regression traces |
 | `requireObservations` | optional. Fail before replay if an `observation` is too rare among the traces Quint explored. `true`: every observation in at least one trace. A number such as `0.05`: every observation in at least that share of traces (like QuickCheck's `cover`). An object `{ "name": 0.05 }`: that share for the named observations, at least one trace for the rest. A share near what the model reaches can fail with some seeds. |
@@ -119,11 +119,13 @@ Run the kit only with inputs you trust: the replay command is executed locally, 
 ## Run
 
 ```sh
-quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] [--require-completion] [--report <file>] -- <command...>
+quint-mbt-kit run <corpus> [--seed <n>] [--itf <dir> [--observations <file>]] [--no-shrink] [--require-completion] [--report <file>] -- <command...>
 ```
 
 1. Rechecks every committed regression trace against the current model (see below) and stops if one no longer fits.
-2. Requests `traces` fresh traces from `quint run --mbt`. Every `trace_<n>.itf.json` Quint writes to the temporary directory is passed to the replay test.
+2. Provides the fresh traces in a temporary directory:
+   - by default, requests `traces` fresh traces from `quint run --mbt` with the corpus's `seed` (or `--seed`). Every `trace_<n>.itf.json` Quint writes is passed to the replay test;
+   - with `--itf <dir>`, copies every `*.itf.json` from `<dir>`, whatever its name, as another generator wrote them (see [Traces from another generator](#traces-from-another-generator)). Quint's `run` is not called, `<dir>` is never changed, `traces` does not apply, and the whole batch is replayed. `--seed` then only records the seed the generator used; leave it out if it is unknown (replaying a batch never needs it). Names may not start with `regression_`, and every state must carry `mbt::actionTaken`: traces written by `quint test` are refused, since coverage, rechecking and shrinking need the action each step took.
 3. Copies every `*.itf.json` from `regressions` into it as `regression_<file>`.
 4. Runs the command with `{dir}` in its arguments replaced by that directory, and with these variables set:
 
@@ -132,15 +134,15 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] [--require-co
    | `QUINT_MBT_KIT_TRACES` | the trace directory |
    | `QUINT_MBT_KIT_FAILED` | optional: append failed trace filenames to this file, one per line |
    | `QUINT_MBT_KIT_FAILURES` | optional JSON Lines on this per-invocation path, one record for the first failing comparison per trace. Absent or empty keeps legacy filename and fallback behavior; a malformed line leaves diagnostics unresolved |
-   | `QUINT_MBT_KIT_SEED` | the seed |
+   | `QUINT_MBT_KIT_SEED` | the seed; unset when `--itf` is given without `--seed` |
    | `QUINT_MBT_KIT_COMPLETED` | only an opted-in batch: a fresh receipt path in the trace directory. Absent for legacy runs and for singleton diagnostic reruns |
 
 5. On child exit 0 without `--require-completion`, the batch directory is deleted. If the command exits 0, `--require-completion` checks `QUINT_MBT_KIT_COMPLETED` before cleanup. The receipt must list each supplied basename, including prefixed regressions, exactly once in any order. Empty lines are ignored; LF and CRLF are accepted; nothing is trimmed or normalized. A matching receipt deletes the directory. An absent or empty receipt is `verified` if no traces were supplied. Otherwise it is `incomplete` and lists every supplied name under `missing`. Any other read error is incomplete with `error`. An invalid receipt keeps the directory and diagnostics, skips shrinking, fallback, and saving, and the CLI exits 1, even without `--report`.
 
    On a nonzero child exit or a signal, the receipt is ignored, the directory is kept, the seed is printed, and existing failure diagnostics are unchanged. The steps below apply only when `QUINT_MBT_KIT_FAILURES` is absent, empty, or made only of comparison records. Any other non-empty line makes diagnostics unresolved: the kit does not replay traces alone, fall back, shrink, or save a regression, even if `QUINT_MBT_KIT_FAILED` names a trace. Records before and after that line are not evidence. The batch exit code is unchanged.
-   - if either report names a supplied trace, names each failed regression. If only fresh traces were named, takes the first by trace number;
-   - if the command named no trace from the batch, tries up to 10 of them one at a time: committed regressions in filename order, then fresh traces in trace-number order. It looks for a trace that consistently returns the batch's exit code and another that consistently passes. If either candidate fails its confirmation, the search continues within the same 10-trace limit. Without a passing comparison, the kit cannot distinguish a trace failure from a startup or build failure and saves nothing. If all probed traces pass, the failure may require multiple traces. The kit reports whether the limit left traces untested;
-   - unless a committed regression already catches the failure, confirms the selected fresh trace on its own and saves the full trace to `regressions/<seed>_trace_<n>.itf.json` **before** trying to shrink it.
+   - if either report names a supplied trace, names each failed regression. If only fresh traces were named, takes the first in trace order (`trace_2` before `trace_10`, and likewise for other names);
+   - if the command named no trace from the batch, tries up to 10 of them one at a time: committed regressions in filename order, then fresh traces in trace order. It looks for a trace that consistently returns the batch's exit code and another that consistently passes. If either candidate fails its confirmation, the search continues within the same 10-trace limit. Without a passing comparison, the kit cannot distinguish a trace failure from a startup or build failure and saves nothing. If all probed traces pass, the failure may require multiple traces. The kit reports whether the limit left traces untested;
+   - unless a committed regression already catches the failure, confirms the selected fresh trace on its own and saves the full trace to `regressions/<seed>_<file>` (`regressions/<file>` when the seed is unknown) **before** trying to shrink it. A numeric suffix is added rather than overwrite another saved trace.
 
    A structured failure record looks like `{"trace":"trace_7.itf.json","check":"commit-delivery.applied","step":8}`. Use the supplied basename and a stable ID for the comparison and its observation point, not the exception text. `step` is an optional ITF state index (0 = initial state); the step may move without changing which comparison failed. A structured record is sufficient: the driver need not also write the filename-only report. When a fresh trace is selected, the kit logs the fresh-failure count and, on that line, the selected trace's check and step when the structured report supplied them, not one line per fresh trace. Every record stays in the kept JSON Lines file.
 
@@ -159,7 +161,7 @@ quint-mbt-kit run <corpus> [--seed <n> | --new-seed] [--no-shrink] [--require-co
 
    The recorded `nondet` picks are kept as they are, so a smaller value is never tried. A shorter candidate must reproduce `reproduce` times before it atomically replaces the saved original. If shrinking is interrupted or the candidate is unstable, the full trace remains usable. `--no-shrink` stops after saving the confirmed original.
 
-The command's exit code is returned, unless an opted-in exit 0 has an invalid receipt, in which case the CLI exits 1. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed, original file).
+The command's exit code is returned, unless an opted-in exit 0 has an invalid receipt, in which case the CLI exits 1. Saved traces carry their origin in `#meta["quint-mbt-kit"]` (Quint version, spec, seed when known, original file).
 
 ### What the test has to do
 
@@ -190,7 +192,7 @@ done
 
 ### Run report
 
-`--report <file>` writes report v2. `counts.replayed` is replaced by `counts.supplied`: fresh traces generated for the batch plus supplied regressions, not proof they were replayed. `counts` is `{generated, supplied, regressions}`. The `coverage` shape and `coverage.json` are unchanged.
+`--report <file>` writes report v3. `counts` is `{generated, supplied, regressions}`: `generated` is the number of fresh traces, whether Quint generated them or `--itf` supplied them, and `supplied` adds the regressions; it is not proof they were replayed. `seed` is `null` when `--itf` is given without `--seed`. `source` says where the fresh traces came from: `{ kind: "generate", seed, fixedSeed }`, where `fixedSeed` is `true` when no `--seed` was given and the corpus's configured seed was used (so a job meant to explore can check it never ran on the fixed one), or `{ kind: "itf", dir, seed?, observations? }`. `timingMs.generate` is the time spent generating or copying them. The `coverage` shape and `coverage.json` are unchanged.
 
 Top-level `completion.status` is `unverified` (default successful batch), `verified` (opted in and complete), `incomplete` (opted in, exit 0; `missing`, `duplicates`, and `unexpected` are always present, even when empty, plus optional `error`), or `not-checked` (nonzero or signal). The driver attests that comparisons ran; the receipt cannot prove their quality or execution. `replayExitCode` is the raw child code: `0` when incomplete, `null` on a signal.
 
@@ -200,7 +202,7 @@ Top-level `completion.status` is `unverified` (default successful batch), `verif
 - A mistake in the model or the driver: fix that and delete the saved trace.
 - A regression trace that no longer fits a changed model is reported before the test runs (see below): reproduce the scenario with the current model, or delete the trace. quint-mbt-kit does not decide this for you.
 
-A missing or unreadable regressions directory is treated as empty. Make sure your test job can read the committed traces. Saving a different trace with the same seed and trace number can overwrite an existing file; inspect changes in the regressions directory before committing.
+A missing or unreadable regressions directory is treated as empty. Make sure your test job can read the committed traces. Inspect changes in the regressions directory before committing.
 
 ### Rechecking regression traces
 
@@ -245,16 +247,36 @@ quint-mbt-kit coverage <dir>   # report the coverage of the ITF traces in a dire
 
 Exit codes: 0 success, 1 a failed Quint run, an observation reached by too few traces, or an incomplete receipt, 2 a usage or configuration error; a signal maps to 1; `run` otherwise returns the command's code.
 
+## Random exploration
+
+quint-mbt-kit does not pick random seeds; the caller passes a new one. Let quint-mbt-kit generate with it, and let your adapter only replay the directory it is given:
+
+```sh
+npx quint-mbt-kit run auth-browser --seed 0x$(openssl rand -hex 8) -- <test command>
+```
+
+This keeps everything: observation counts, the pinned Quint version, and a seed that regenerates the same traces. A different seed only draws other traces from the same distribution; how diverse they are depends on the model, `--max-steps` and `--max-samples`, which coverage and observations measure.
+
+### Traces from another generator
+
+When another generator, such as a quint-connect runner, has to produce the traces, hand its batch over with `--itf` instead:
+
+```sh
+npx quint-mbt-kit run auth-browser --itf out --seed <its seed> [--observations out/quint.log] -- <test command>
+```
+
+quint-mbt-kit then knows only what the generator tells it: give the seed it used with `--seed`, and its `quint run` output (Quint prints observation counts on stdout) with `--observations` if `requireObservations` is set; without it the run stops rather than count the supplied files. Use the same Quint version and arguments as the config, or the batch is not what this corpus describes: the same seed with another backend or other arguments gives other traces. To replay a retained batch later, run `--itf` on the same directory again; it is replayed as is.
+
 ## Example CI
 
 ```yaml
-# every pull request: fixed seed plus regressions
+# every pull request: the fixed seed plus regressions, so the same code gives the same result
 - run: npx quint-mbt-kit run auth-browser -- flutter test --dart-define=TRACES={dir} test/auth_browser_mbt_test.dart
-# weekly: a new seed each time
-- run: npx quint-mbt-kit run auth-browser --new-seed -- flutter test --dart-define=TRACES={dir} test/auth_browser_mbt_test.dart
+# weekly: a new seed each time; failures found here become regressions the pull-request job replays
+- run: npx quint-mbt-kit run auth-browser --seed 0x$(openssl rand -hex 8) --report report.json -- flutter test --dart-define=TRACES={dir} test/auth_browser_mbt_test.dart
 ```
 
-On CI, upload the regressions directory when the job fails so the saved traces can be committed.
+On CI, upload the regressions directory and the report when the job fails so the saved traces can be committed.
 
 ## License
 

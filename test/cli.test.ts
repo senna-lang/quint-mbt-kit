@@ -4,7 +4,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -446,9 +446,9 @@ test("a fresh trace the test reports as failed is saved and replayed by later ru
   assert.deepEqual(new Set(actions.slice(1)), new Set(["add"]), "the toggles in between are removed");
   assert.match(first.stderr, /rerun with --seed 0x7/);
 
-  const second = replay(dir, "pass", "--new-seed");
+  const second = replay(dir, "pass", "--seed", "0x99");
   assert.equal(second.code, 0, second.stderr);
-  assert.notEqual(second.seen!.seed, "0x7");
+  assert.equal(second.seen!.seed, "0x99");
   for (const f of saved) assert.ok(second.seen!.files.includes(`regression_${f}`), f);
   assert.equal(second.seen!.files.filter((f) => f.startsWith("trace_")).length, 20);
   assert.ok(!existsSync(second.seen!.dir), "a passing run removes its traces");
@@ -460,7 +460,7 @@ test("a bug a committed regression trace already catches does not save more trac
   const first = replay(dir, "six");
   t.after(() => rmSync(first.seen!.dir, { recursive: true, force: true }));
   const before = regressions(dir);
-  const again = replay(dir, "six", "--new-seed");
+  const again = replay(dir, "six", "--seed", "0x99");
   t.after(() => rmSync(again.seen!.dir, { recursive: true, force: true }));
   assert.equal(again.code, 1);
   assert.deepEqual(regressions(dir), before);
@@ -685,10 +685,11 @@ test("a run without max-samples reports coverage of every fresh trace with the o
   assert.ok(Object.keys(batch.coverage.replayed).some((u) => u.startsWith("action ")));
   const data = readRunReport(dir);
   assert.deepEqual(data, {
-    version: 2,
+    version: 3,
     corpus: "counter",
     quint: "0.35.0",
     seed: batch.seed,
+    source: { kind: "generate", seed: "123", fixedSeed: false },
     requested: { traces: 5 },
     counts: { generated: batch.files.length, supplied: batch.files.length, regressions: 0 },
     coverage: { replayed: batch.coverage.replayed },
@@ -819,6 +820,130 @@ for (const row of [
 test("configuration and usage mistakes exit with code 2", () => {
   assert.match(cli(project({ args: ["--seed", "1"] }), "run", "counter", "--", "true").stderr, /--seed is set by/);
   assert.equal(cli(project(), "run", "counter", "--seed", "abc", "--", "true").code, 2);
+  assert.equal(cli(project(), "run", "counter", "--observations", "out.log", "--", "true").code, 2);
+});
+
+test("--new-seed is gone: random exploration passes a new --seed", () => {
+  const r = cli(project(), "run", "counter", "--new-seed", "--", "true");
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /unexpected option --new-seed/);
+});
+
+test("a run on the corpus's fixed seed says so in the log and the report", (t) => {
+  const dir = project({ traces: 5 });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const r = replay(dir, "pass", "--report", "run-report.json");
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stderr, /seed 0x7 \(the corpus's fixed seed; pass --seed to explore others\)/);
+  assert.deepEqual(readRunReport(dir).source, { kind: "generate", seed: "0x7", fixedSeed: true });
+});
+
+/** A batch as another generator would leave it: Quint's traces under other names. */
+function supplied(dir: string): { itf: string; files: string[] } {
+  const generated = replay(dir, "startup", "--seed", "0x5");
+  const itf = join(dir, "connect-out");
+  mkdirSync(itf);
+  for (const f of generated.seen!.files.filter((f) => f.startsWith("trace_"))) {
+    copyFileSync(join(generated.seen!.dir, f), join(itf, f.replace(/^trace_(\d+)/, "Counter-$1")));
+  }
+  rmSync(generated.seen!.dir, { recursive: true, force: true });
+  rmSync(join(dir, "startup.json"), { force: true });
+  return { itf, files: readdirSync(itf).sort() };
+}
+
+const snapshot = (dir: string) => readdirSync(dir).sort().map((f) => [f, readFileSync(join(dir, f), "utf8")]);
+
+test("with --itf, the supplied batch is replayed as given, without running quint run", (t) => {
+  const dir = project();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { itf, files } = supplied(dir);
+  const before = snapshot(itf);
+  // A flag quint run rejects: generating would fail; rechecking and shrinking use other Quint commands.
+  const config = JSON.parse(readFileSync(join(dir, "quint-mbt-kit.json"), "utf8"));
+  config.corpora.counter.args.push("--no-such-flag");
+  writeFileSync(join(dir, "quint-mbt-kit.json"), JSON.stringify(config));
+
+  const passed = replay(dir, "pass", "--itf", itf, "--report", "run-report.json");
+  assert.equal(passed.code, 0, passed.stderr);
+  assert.deepEqual(passed.seen!.files.sort(), files);
+  assert.equal(passed.seen!.seed, undefined, "no seed is invented");
+  assert.match(passed.stderr, /generating seed not given/);
+  assert.match(passed.stderr, /coverage: action \d+, after \d+, state \d+/);
+  const data = readRunReport(dir);
+  assert.equal(data.seed, null);
+  assert.deepEqual(data.source, { kind: "itf", dir: itf });
+  assert.deepEqual(data.counts, { generated: files.length, supplied: files.length, regressions: 0 });
+
+  const failed = replay(dir, "six", "--itf", itf);
+  t.after(() => rmSync(failed.seen!.dir, { recursive: true, force: true }));
+  assert.equal(failed.code, 1, failed.stderr);
+  assert.match(failed.stderr, /after the first failure/, "the failed trace is shrunk");
+  const [saved] = regressions(dir);
+  assert.match(saved!, /^Counter-\d+\.itf\.json$/);
+  const doc = JSON.parse(readFileSync(join(dir, "regressions", saved!), "utf8"));
+  assert.deepEqual(doc["#meta"]["quint-mbt-kit"], { quint: "0.35.0", spec: "counter.qnt", trace: saved });
+  assert.match(failed.stderr, new RegExp(`rerun with --itf ${itf}`));
+  assert.deepEqual(snapshot(itf), before, "the caller's files are untouched");
+
+  // The same batch with its seed: the saved regression is replayed alongside it and already catches the bug.
+  const again = replay(dir, "six", "--itf", itf, "--seed", "0x5");
+  t.after(() => rmSync(again.seen!.dir, { recursive: true, force: true }));
+  assert.equal(again.code, 1);
+  assert.equal(again.seen!.seed, "0x5");
+  assert.ok(again.seen!.files.includes(`regression_${saved}`));
+  assert.match(again.stderr, /1 of 1 regression traces still fit the model/);
+  assert.match(again.stderr, /none saved, since a committed regression trace already fails/);
+  assert.deepEqual(snapshot(itf), before);
+});
+
+test("with --itf and --seed, the saved trace records the generator's seed", (t) => {
+  const dir = project();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { itf } = supplied(dir);
+  const r = replay(dir, "six", "--itf", itf, "--seed", "0x5", "--no-shrink");
+  t.after(() => rmSync(r.seen!.dir, { recursive: true, force: true }));
+  assert.equal(r.code, 1, r.stderr);
+  const [saved] = regressions(dir);
+  assert.match(saved!, /^0x5_Counter-\d+\.itf\.json$/);
+  assert.equal(JSON.parse(readFileSync(join(dir, "regressions", saved!), "utf8"))["#meta"]["quint-mbt-kit"].seed, "0x5");
+});
+
+test("with --itf, requireObservations uses the generator's Quint counts and never counts the files", (t) => {
+  const dir = project({ requireObservations: 0.5 });
+  const source = project();
+  t.after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(source, { recursive: true, force: true });
+  });
+  const { itf } = supplied(source);
+  const missing = replay(dir, "pass", "--itf", itf);
+  assert.equal(missing.code, 2);
+  assert.match(missing.stderr, /requireObservations needs Quint's counts .*--observations/);
+  assert.equal(missing.seen, undefined);
+
+  const low = join(dir, "low.txt");
+  writeFileSync(low, "[ok] No violation found\nObservations:\nreached was observed in 3 trace(s) out of 20 explored (15.00%)\n");
+  const short = replay(dir, "pass", "--itf", itf, "--observations", low);
+  assert.equal(short.code, 1);
+  assert.match(short.stderr, /in .*low\.txt, Quint observed reached in 3 of 20 traces, below the required 50%/);
+  assert.equal(short.seen, undefined);
+
+  const high = join(dir, "high.txt");
+  writeFileSync(high, "Observations:\nreached was observed in 12 trace(s) out of 20 explored (60.00%)\n");
+  const ok = replay(dir, "pass", "--itf", itf, "--observations", high);
+  assert.equal(ok.code, 0, ok.stderr);
+});
+
+test("--itf refuses traces without MBT metadata, such as quint test output", (t) => {
+  const dir = project();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const itf = join(dir, "tests");
+  mkdirSync(itf);
+  writeFileSync(join(itf, "sixRun_0.itf.json"), JSON.stringify({ states: [{ n: { "#bigint": "0" }, flag: false }] }));
+  const r = replay(dir, "pass", "--itf", itf);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /sixRun_0\.itf\.json: states lack mbt::actionTaken/);
+  assert.equal(r.seen, undefined);
 });
 
 test("--report rejects missing, empty, and repeated values without consuming the replay command", (t) => {

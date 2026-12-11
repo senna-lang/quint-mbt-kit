@@ -1,15 +1,16 @@
-// `run`: generate fresh traces with the configured seed (or a new one), add the
-// committed regression traces, and run the replay test on all of them. On
+// `run`: take fresh traces, generated here with the configured seed or --seed,
+// or supplied as a directory of ITF files another generator wrote (--itf), add
+// the committed regression traces, and run the replay test on all of them. On
 // failure, use reported trace names, structured comparison records, or a bounded
 // search for a failure in isolation. One repeatably failing fresh trace is saved
 // before shrinking and kept as a regression, so that once committed it is
 // replayed whatever the seed.
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { type Config, type Corpus, UsageError } from "./config.ts";
+import { type Config, type Corpus, type ObservationRequirement, UsageError } from "./config.ts";
 import { type ItfTrace, report, unitsOf } from "./coverage.ts";
 import { replaySteps, revalidate } from "./model.ts";
 import { capture, quintCommand, runExitCode } from "./toolchain.ts";
@@ -22,14 +23,35 @@ type Log = (line: string) => void;
 
 const SEED = /^(?:0x[0-9a-fA-F]+|\d+)$/;
 const MAX_SAMPLES = /^--(?:max-samples|maxSamples)(?:=|$)/;
-const TRACE_FILE = /^trace_(\d+)\.itf\.json$/;
-const compareTraceNumbers = (a: string, b: string) => Number(TRACE_FILE.exec(a)![1]) - Number(TRACE_FILE.exec(b)![1]);
+/** Fresh traces in trace order: `trace_2` before `trace_10`, and the same for names another generator chose. */
+const compareTraceNames = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
 const REGRESSION_PREFIX = "regression_";
 /** `#meta` fields that change between identical runs or machines. */
 const VOLATILE_META = ["description", "timestamp", "source"];
 
-export function newSeed(): string {
-  return `0x${randomBytes(8).toString("hex")}`;
+/** Where the fresh traces come from. */
+export type Source =
+  /** Generated here. `fixedSeed`: no --seed was given, so the corpus's configured seed was used. */
+  | { readonly kind: "generate"; readonly seed: string; readonly fixedSeed: boolean }
+  /**
+   * ITF files another generator wrote. `seed` is the generator's seed, recorded
+   * when given; `observations` is the output of the `quint run` that wrote them.
+   */
+  | { readonly kind: "itf"; readonly dir: string; readonly seed?: string; readonly observations?: string };
+
+/** Lines of Quint's run output worth showing. */
+const QUINT_REPORT = /^\[(?:ok|warning)\]|was observed in/;
+
+/** The arguments that reproduce a run's fresh traces. */
+function rerunHint(source: Source): string {
+  return source.kind === "generate" ? `--seed ${source.seed}` : `--itf ${source.dir}`;
+}
+
+/** The fresh traces of a batch, their coverage, and how long providing them took. */
+interface FreshTraces {
+  readonly fresh: string[];
+  readonly coverage: { replayed: Record<string, number> };
+  readonly generateMs: number;
 }
 
 /**
@@ -37,7 +59,14 @@ export function newSeed(): string {
  * coverage along with generation metrics. Fails on a Quint error or, if
  * required, an unreached observation.
  */
-async function generate(config: Config, corpus: Corpus, seed: string, dir: string, measure: boolean, log: Log) {
+async function generate(
+  config: Config,
+  corpus: Corpus,
+  seed: string,
+  dir: string,
+  measure: boolean,
+  log: Log,
+): Promise<FreshTraces> {
   const requested = String(corpus.traces);
   const args = ["run", corpus.spec, ...corpus.args];
   if (!corpus.args.some((arg) => MAX_SAMPLES.test(arg))) args.push("--max-samples", requested);
@@ -48,39 +77,105 @@ async function generate(config: Config, corpus: Corpus, seed: string, dir: strin
   const generateMs = measure ? performance.now() - started : 0;
   if (code !== 0) throw new CheckFailure(`quint run failed for ${corpus.name} with seed ${seed} (exit ${code}):\n${output}`);
   const lines = output.split("\n");
-  for (const line of lines) if (/^\[(?:ok|warning)\]|was observed in/.test(line)) log(line);
-  const required = corpus.requireObservations;
-  if (required) {
-    if (!lines.some((l) => l.startsWith("Observations:"))) {
-      throw new CheckFailure(
-        `${corpus.name}: Quint reported no observations; define \`observation\`s and keep --verbosity at 2 or more`,
+  for (const line of lines) if (QUINT_REPORT.test(line)) log(line);
+  if (corpus.requireObservations) checkObservations(corpus, corpus.requireObservations, lines, `with seed ${seed}`);
+  const fresh = await itfFiles(dir);
+  return { fresh, coverage: await writeCoverage(dir, fresh, log), generateMs };
+}
+
+/**
+ * Copies a supplied batch of ITF files into `dir`, leaving the originals alone,
+ * and reports its coverage. Quint is not run: with `requireObservations`, the
+ * counts come from the output of the `quint run` that wrote the batch.
+ */
+async function consume(
+  corpus: Corpus,
+  source: Source & { kind: "itf" },
+  dir: string,
+  measure: boolean,
+  log: Log,
+): Promise<FreshTraces> {
+  const started = measure ? performance.now() : 0;
+  const fresh = await itfFiles(source.dir);
+  if (fresh.length === 0) throw new UsageError(`no *.itf.json files in ${source.dir}`);
+  const clash = fresh.find((f) => f.startsWith(REGRESSION_PREFIX));
+  if (clash) throw new UsageError(`${join(source.dir, clash)}: fresh trace names may not start with ${REGRESSION_PREFIX}`);
+  // Coverage, rechecking and step removal read the action each state records, which
+  // only `quint run --mbt` writes; `quint test` traces lack it.
+  for (const file of fresh) {
+    let doc: unknown;
+    try {
+      doc = JSON.parse(await readFile(join(source.dir, file), "utf8"));
+    } catch (e) {
+      throw new UsageError(`${join(source.dir, file)}: not ITF JSON (${(e as Error).message})`);
+    }
+    const states = doc !== null && typeof doc === "object" && "states" in doc ? doc.states : undefined;
+    const mbt = Array.isArray(states) && states.length > 0 &&
+      states.every((s) => s !== null && typeof s === "object" && "mbt::actionTaken" in s);
+    if (!mbt) {
+      throw new UsageError(
+        `${join(source.dir, file)}: states lack mbt::actionTaken; --itf takes traces written by quint run --mbt, not quint test`,
       );
     }
-    // Quint counts them: "<name> was observed in <n> trace(s) out of <m> explored (<p>%)".
-    const observed = new Map<string, { n: number; m: number }>();
-    for (const l of lines) {
-      const m = /^(\S+) was observed in (\d+) trace\(s\) out of (\d+) explored/.exec(l);
-      if (m) observed.set(m[1]!, { n: Number(m[2]), m: Number(m[3]) });
-    }
-    const short: string[] = [];
-    for (const name of Object.keys(required.byName)) {
-      if (!observed.has(name)) throw new UsageError(`${corpus.name}: requireObservations names ${name}, which Quint did not report`);
-    }
-    for (const [name, { n, m }] of observed) {
-      const min = required.byName[name] ?? required.all;
-      if (n === 0) short.push(`${name} in no trace`);
-      else if (n / m < min) short.push(`${name} in ${n} of ${m} traces, below the required ${min * 100}%`);
-    }
-    if (short.length > 0) {
-      throw new CheckFailure(`${corpus.name}: with seed ${seed}, Quint observed ${short.join("; ")}`);
-    }
   }
-  const fresh = await itfFiles(dir);
+  let lines: string[] | undefined;
+  if (source.observations !== undefined) {
+    let text: string;
+    try {
+      text = await readFile(source.observations, "utf8");
+    } catch {
+      throw new UsageError(`cannot read ${source.observations}`);
+    }
+    lines = text.split("\n");
+    for (const line of lines) if (QUINT_REPORT.test(line)) log(line);
+  }
+  const required = corpus.requireObservations;
+  if (required) {
+    if (lines === undefined) {
+      throw new UsageError(
+        `${corpus.name}: requireObservations needs Quint's counts from when ${source.dir} was generated; ` +
+          `pass --observations <file> with the output of that quint run`,
+      );
+    }
+    checkObservations(corpus, required, lines, `in ${source.observations}`);
+  }
+  for (const file of fresh) await copyFile(join(source.dir, file), join(dir, file));
+  const coverage = await writeCoverage(dir, fresh, log);
+  return { fresh, coverage, generateMs: measure ? performance.now() - started : 0 };
+}
+
+/** Fails when Quint's run output reports an observation reached by too few traces. */
+function checkObservations(corpus: Corpus, required: ObservationRequirement, lines: readonly string[], where: string): void {
+  if (!lines.some((l) => l.startsWith("Observations:"))) {
+    throw new CheckFailure(
+      `${corpus.name}: Quint reported no observations; define \`observation\`s and keep --verbosity at 2 or more`,
+    );
+  }
+  // Quint counts them: "<name> was observed in <n> trace(s) out of <m> explored (<p>%)".
+  const observed = new Map<string, { n: number; m: number }>();
+  for (const l of lines) {
+    const m = /^(\S+) was observed in (\d+) trace\(s\) out of (\d+) explored/.exec(l);
+    if (m) observed.set(m[1]!, { n: Number(m[2]), m: Number(m[3]) });
+  }
+  const short: string[] = [];
+  for (const name of Object.keys(required.byName)) {
+    if (!observed.has(name)) throw new UsageError(`${corpus.name}: requireObservations names ${name}, which Quint did not report`);
+  }
+  for (const [name, { n, m }] of observed) {
+    const min = required.byName[name] ?? required.all;
+    if (n === 0) short.push(`${name} in no trace`);
+    else if (n / m < min) short.push(`${name} in ${n} of ${m} traces, below the required ${min * 100}%`);
+  }
+  if (short.length > 0) throw new CheckFailure(`${corpus.name}: ${where}, Quint observed ${short.join("; ")}`);
+}
+
+/** Reports and records how many fresh traces reached each coverage unit. */
+async function writeCoverage(dir: string, fresh: readonly string[], log: Log): Promise<{ replayed: Record<string, number> }> {
   const counts = await coverageCounts(dir, fresh);
   log(report(counts));
   const coverage = { replayed: Object.fromEntries(counts) };
   await writeFile(join(dir, COVERAGE_FILE), JSON.stringify(coverage, null, 2));
-  return { fresh, coverage, generateMs };
+  return coverage;
 }
 
 const COVERAGE_FILE = "coverage.json";
@@ -133,36 +228,37 @@ async function writeAtomically(target: string, contents: string): Promise<void> 
 function regressionContents(
   config: Config,
   corpus: Corpus,
-  seed: string,
+  seed: string | undefined,
   file: string,
   doc: Record<string, unknown>,
 ): string {
   const meta = Object.fromEntries(
     Object.entries((doc["#meta"] ?? {}) as Record<string, unknown>).filter(([k]) => !VOLATILE_META.includes(k)),
   );
-  meta["quint-mbt-kit"] = { quint: config.quint, spec: corpus.specPath, seed, trace: file };
+  meta["quint-mbt-kit"] = { quint: config.quint, spec: corpus.specPath, ...(seed === undefined ? {} : { seed }), trace: file };
   return `${JSON.stringify({ ...doc, "#meta": meta }, null, 2)}\n`;
 }
 
-/** Saves a failed fresh trace under the regressions directory, recording where it came from. */
-async function saveRegression(
-  config: Config,
-  corpus: Corpus,
-  seed: string,
-  file: string,
-  doc: Record<string, unknown>,
-): Promise<string> {
+/**
+ * Picks where a failed fresh trace is saved: `<seed>_<file>`, or `<file>` when the
+ * seed is unknown. A supplied batch may reuse names (trace_0, ...) across runs,
+ * so a numeric suffix is added rather than overwrite another saved trace.
+ */
+async function regressionTarget(corpus: Corpus, seed: string | undefined, file: string): Promise<string> {
   await mkdir(corpus.regressions, { recursive: true });
-  const target = join(corpus.regressions, `${seed}_${file}`);
-  await writeAtomically(target, regressionContents(config, corpus, seed, file, doc));
-  return target;
+  const stem = seed === undefined ? file : `${seed}_${file}`;
+  const taken = new Set(await itfFiles(corpus.regressions));
+  let name = stem;
+  for (let i = 2; taken.has(name); i++) name = stem.replace(/\.itf\.json$/, `_${i}.itf.json`);
+  return join(corpus.regressions, name);
 }
 
 /** The test command and the environment every invocation of it gets. */
 interface Replay {
   readonly program: string;
   readonly args: readonly string[];
-  readonly seed: string;
+  /** The seed the fresh traces were generated with, when known. */
+  readonly seed: string | undefined;
 }
 
 const FAILED_LIST = "failed.txt";
@@ -246,7 +342,8 @@ function replayEnv(replay: Replay, dir: string, completed?: string): NodeJS.Proc
   env.QUINT_MBT_KIT_TRACES = dir;
   env.QUINT_MBT_KIT_FAILED = join(dir, FAILED_LIST);
   env.QUINT_MBT_KIT_FAILURES = join(dir, FAILURES_FILE);
-  env.QUINT_MBT_KIT_SEED = replay.seed;
+  if (replay.seed === undefined) delete env.QUINT_MBT_KIT_SEED;
+  else env.QUINT_MBT_KIT_SEED = replay.seed;
   if (completed !== undefined) env[COMPLETED_ENV] = completed;
   return env;
 }
@@ -463,7 +560,7 @@ async function fallbackTrace(
   let signaled = false;
   try {
     while (examined < limit) {
-      if (examined === regressions.length) fresh.sort(compareTraceNumbers);
+      if (examined === regressions.length) fresh.sort(compareTraceNames);
       const file = examined < regressions.length
         ? REGRESSION_PREFIX + regressions[examined]!
         : fresh[examined - regressions.length]!;
@@ -753,7 +850,7 @@ async function reportedFailures(
   let regressionFailed = false;
   const checks = new Map<string, Comparison>();
   const accept = (name: string, channel: "FAILED" | "FAILURES"): boolean => {
-    const supplied = batchNames.has(name) && (name.startsWith(REGRESSION_PREFIX) || TRACE_FILE.test(name));
+    const supplied = batchNames.has(name);
     if (!supplied) {
       log(`ignored unknown trace in $QUINT_MBT_KIT_${channel}: ${name}`);
       return false;
@@ -773,7 +870,7 @@ async function reportedFailures(
     if (!accept(name, "FAILURES")) continue;
     checks.set(name, comparison);
   }
-  return { fresh: [...freshFailed].sort(compareTraceNumbers), regressionFailed, checks, unresolved: false };
+  return { fresh: [...freshFailed].sort(compareTraceNames), regressionFailed, checks, unresolved: false };
 }
 
 /**
@@ -787,7 +884,7 @@ export async function run(
   corpus: Corpus,
   command: readonly string[],
   options: {
-    readonly seed: string;
+    readonly source: Source;
     readonly shrink: boolean;
     readonly reportFile: string | undefined;
     readonly requireCompletion: boolean;
@@ -795,18 +892,26 @@ export async function run(
   log: Log,
 ): Promise<number> {
   const [program, ...args] = command;
-  const { seed, reportFile, requireCompletion } = options;
+  const { source, reportFile, requireCompletion } = options;
+  const { seed } = source;
   const measure = reportFile !== undefined;
   if (program === undefined) throw new UsageError("run needs a command after --");
-  if (!SEED.test(seed)) throw new UsageError(`seed must be a decimal or 0x-prefixed hex number, got ${seed}`);
+  if (seed !== undefined && !SEED.test(seed)) throw new UsageError(`seed must be a decimal or 0x-prefixed hex number, got ${seed}`);
   const replay: Replay = { program, args, seed };
 
   const regressions = await itfFiles(corpus.regressions);
   const batchStarted = measure ? performance.now() : 0;
   await checkRegressions(config, corpus, regressions, log);
   const dir = await mkdtemp(join(tmpdir(), "quint-mbt-kit-"));
-  log(`${corpus.name}: seed ${seed}`);
-  const { fresh, coverage, generateMs } = await generate(config, corpus, seed, dir, measure, log);
+  let taken: FreshTraces;
+  if (source.kind === "generate") {
+    log(`${corpus.name}: seed ${source.seed}${source.fixedSeed ? " (the corpus's fixed seed; pass --seed to explore others)" : ""}`);
+    taken = await generate(config, corpus, source.seed, dir, measure, log);
+  } else {
+    log(`${corpus.name}: traces from ${source.dir}, ${seed === undefined ? "generating seed not given" : `seed ${seed}`}`);
+    taken = await consume(corpus, source, dir, measure, log);
+  }
+  const { fresh, coverage, generateMs } = taken;
   for (const file of regressions) await copyFile(join(corpus.regressions, file), join(dir, REGRESSION_PREFIX + file));
   log(`${fresh.length} fresh and ${regressions.length} regression traces in ${dir}`);
 
@@ -840,10 +945,11 @@ export async function run(
   try {
     if (reportFile !== undefined) {
       await writeFile(reportFile, JSON.stringify({
-        version: 2,
+        version: 3,
         corpus: corpus.name,
         quint: config.quint,
-        seed,
+        seed: seed ?? null,
+        source,
         requested: { traces: corpus.traces },
         counts: { generated: fresh.length, supplied: fresh.length + regressions.length, regressions: regressions.length },
         coverage,
@@ -861,7 +967,7 @@ export async function run(
   }
   if (exitCode === 0) return 0;
   if (code === 0) {
-    log(`traces kept in ${dir}; rerun with --seed ${seed}`);
+    log(`traces kept in ${dir}; rerun with ${rerunHint(source)}`);
     return 1;
   }
 
@@ -900,13 +1006,14 @@ export async function run(
           if (trace.file.startsWith(REGRESSION_PREFIX)) {
             log(`fallback: regression trace still fails: ${trace.file.slice(REGRESSION_PREFIX.length)}`);
           } else {
-            const target = await saveRegression(config, corpus, seed, trace.file, trace.doc);
+            const target = await regressionTarget(corpus, seed, trace.file);
+            await writeAtomically(target, regressionContents(config, corpus, seed, trace.file, trace.doc));
             log(`saved ${target}`);
             if (options.shrink) {
               try {
                 const shorter = await shrinkConfirmed(config, corpus, trace, log);
                 if (shorter) {
-                  await saveRegression(config, corpus, seed, trace.file, shorter);
+                  await writeAtomically(target, regressionContents(config, corpus, seed, trace.file, shorter));
                   log(`replaced ${target} with the shorter trace`);
                 }
               } catch (error) {
@@ -923,6 +1030,6 @@ export async function run(
   } catch (error) {
     log(`post-failure diagnostics failed: ${error instanceof Error ? error.message : String(error)}`);
   }
-  log(`traces kept in ${dir}; rerun with --seed ${seed}`);
+  log(`traces kept in ${dir}; rerun with ${rerunHint(source)}`);
   return code ?? 1;
 }

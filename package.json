@@ -1,7 +1,7 @@
 {
   "name": "quint-mbt-kit",
   "version": "0.1.0",
-  "description": "Make passing Quint model-based tests mean more: property-based testing practices (seed rotation, shrunk regression traces, flaky detection, coverage) for replay tests in any language",
+  "description": "Make passing Quint model-based tests mean more: property-based testing practices (shrunk regression traces, flaky detection, coverage, replay of supplied trace batches) for replay tests in any language",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
