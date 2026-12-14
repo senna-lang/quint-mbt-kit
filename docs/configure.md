@@ -28,7 +28,7 @@ Run the kit only with inputs you trust: the replay command is executed locally, 
 | --- | --- |
 | `quint` | exact Quint version, such as `0.35.0`, so every machine generates the same traces from the same seed |
 | `spec` | the specification |
-| `args` | extra `quint run` arguments. `--max-samples` defaults to `traces` unless you set it here. The kit sets `--seed`, `--n-traces`, `--out-itf` and `--mbt` and rejects them here |
+| `args` | extra `quint run` arguments. An explicit `--backend` also selects the backend for saved-trace rechecks and shrink candidates. `--max-samples` defaults to `traces` unless you set it here. The kit sets `--seed`, `--n-traces`, `--out-itf` and `--mbt` and rejects them here |
 | `seed` | the fixed seed, used when `run` generates the traces and is not given `--seed`. Pull requests use it so the same code always replays the same traces |
 | `traces` | number of fresh traces to request from Quint |
 | `regressions` | directory of committed regression traces (`quint-mbt-kit docs show regressions`) |

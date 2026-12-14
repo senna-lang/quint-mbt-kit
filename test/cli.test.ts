@@ -1044,6 +1044,36 @@ test("opted-in completion receipts verify any order and keep incomplete batches"
   check("receipt-alias", { status: "incomplete", missing: [first], duplicates: [], unexpected: [`./${first}`] }, true);
 });
 
+test("the corpus's TypeScript backend revalidates saved traces without installing Rust", async (t) => {
+  for (const backend of [["--backend", "typescript"], ["--backend=typescript"]]) {
+    await t.test(backend.join(" "), (t) => {
+      const dir = project({ traces: 2, args: ["--invariant", "small", "--max-steps", "8", ...backend] });
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+      const seeded = replay(dir, "seed-regression");
+      assert.equal(seeded.code, 0, seeded.stderr);
+      assert.deepEqual(regressions(dir), ["saved.itf.json"]);
+
+      const quintHome = mkdtempSync(join(dir, "quint-home-"));
+      const receipts = join(dir, "receipt-reverse.json");
+      const r = spawnSync(process.execPath, [
+        CLI, "run", "counter", "--report", "run-report.json", "--require-completion",
+        "--", process.execPath, "replay.mjs", "receipt-reverse", receipts,
+      ], { cwd: dir, encoding: "utf8", env: { ...process.env, QUINT_HOME: quintHome } });
+      const [batch] = readCalls(receipts);
+      if (batch) t.after(() => rmSync(batch.dir, { recursive: true, force: true }));
+
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stderr, /1 of 1 regression traces still fit the model/);
+      assert.ok(batch?.files.includes("regression_saved.itf.json"));
+      const report = readRunReport(dir);
+      assert.deepEqual(report.counts, { generated: 2, supplied: 3, regressions: 1 });
+      assert.deepEqual(report.completion, { status: "verified" });
+      assert.ok(!readdirSync(quintHome).some((name) => name.startsWith("rust-evaluator")));
+    });
+  }
+});
+
 const CHECK = "commit-delivery.applied";
 
 function recordedChecks(report: string): { invocation: number; record: { trace: string; check: string; step?: number } }[] {

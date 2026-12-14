@@ -247,6 +247,7 @@ export async function replaySteps(
     lines.push("}", "");
     const file = join(dir, "replay.qnt");
     await writeFile(file, lines.join("\n"));
+    const backend = flag(corpus.args, "--backend");
     const { output } = await capture(
       ...quintCommand(config.quint, [
         "test",
@@ -257,6 +258,7 @@ export async function replaySteps(
         "^quintMbtKitReplay\\d+$",
         "--out-itf",
         join(dir, "{test}.itf.json"),
+        ...(backend === undefined ? [] : ["--backend", backend]),
       ]),
     );
     for (const r of runs) {
